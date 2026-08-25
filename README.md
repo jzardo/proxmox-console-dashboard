@@ -1,0 +1,165 @@
+# Proxmox Console Dashboard
+
+A full-screen, adaptive terminal dashboard for the local console of a Proxmox
+VE host. It starts on `tty1` before login and turns an otherwise idle monitor
+into a simple, glanceable view of infrastructure health.
+
+```text
+ PROXMOX // CONSOLE DASHBOARD                         pve01 | 14:32:18
+ HOST UP 12d 04h // VMs 5/6 RUNNING // LINK eno1 1000 Mb/s // PROBES 2s
+
+ + CONNECTIVITY / LATENCY / OPTIONAL HOSTS ---------------------------+
+ | INTERNET [ ONLINE ]   DNS [ ONLINE ]   GATEWAY [ ONLINE ]          |
+ +--------------------------------------------------------------------+
+ | HOST / CPU AND RESOURCES        | NETWORK / GATEWAY BANDWIDTH      |
+ | CPU history                     | RX history                       |
+ | RAM history                     | TX history                       |
+ +--------------------------------------------------------------------+
+ | VIRTUAL MACHINES: status, CPU, RAM, uptime and network totals      |
+ +--------------------------------------------------------------------+
+ ALT+F2 LOCAL LOGIN                                      READ ONLY
+```
+
+## Why this exists
+
+This project started for fun: how much useful situational awareness can fit on
+the text console of a hypervisor?
+
+It is also practical. Proxmox hosts often live in remote sites, branch offices,
+small racks, labs and unattended locations. A nearby employee may not know
+Linux or virtualization, but they can still report “Internet is red”, “the
+gateway is offline” or “three out of four VMs are running.” No browser, API
+token or authenticated session is needed just to understand the basics.
+
+The dashboard is designed to be useful for:
+
+- non-technical staff helping with first-line checks;
+- remote sites and branch offices;
+- homelabs, small server rooms and wall-mounted console displays;
+- technicians who want a quick status view before logging in;
+- anyone who thinks an idle text console deserves a little personality.
+
+## Features
+
+- full-screen `curses` TUI that adapts to wide and compact consoles;
+- Internet status with ICMP and HTTPS fallback;
+- automatic discovery and periodic refresh of the default gateway;
+- direct health checks for every DNS server in `/etc/resolv.conf`;
+- zero to three optional monitored hosts with labels and latency;
+- smooth sliding CPU and RAM history charts;
+- RX/TX history and live gateway-uplink utilization;
+- Proxmox VM and LXC status, CPU, RAM, uptime and network totals;
+- automatic physical-uplink and link-speed detection for Linux bridges;
+- readable color palette for standard Linux 8/16-color consoles;
+- no third-party Python packages and no stored credentials;
+- local login preserved on `tty2` with `Alt+F2`.
+
+## Requirements
+
+- a Proxmox VE host using systemd;
+- Python 3 with the standard `curses` module;
+- standard Proxmox and Linux tools: `pvesh`, `ip`, `ping`, `systemctl`, `dmesg`
+  and `setterm`;
+- root access for installation.
+
+## Installation
+
+Clone the repository on the Proxmox host and run the installer as root:
+
+```bash
+git clone https://github.com/jzardo/proxmox-console-dashboard.git
+cd proxmox-console-dashboard
+chmod +x install.sh uninstall.sh proxmox-console-dashboard
+sudo ./install.sh
+```
+
+The installer:
+
+1. backs up an existing installation;
+2. reserves `tty1` for the dashboard;
+3. explicitly enables a login prompt on `tty2`;
+4. installs and starts `proxmox-console-dashboard.service`.
+
+Press `Alt+F2` on a text console to reach the local login prompt. SSH access is
+not changed.
+
+## Configuration
+
+Configuration lives at:
+
+```text
+/etc/default/proxmox-console-dashboard
+```
+
+Gateway, DNS servers, route interface, physical uplink and link speed are
+autodetected. No site-specific settings are required.
+
+### Optional monitored hosts
+
+Configure up to three additional targets. Entries with an empty target are
+hidden:
+
+```bash
+OPTIONAL_HOST_1_LABEL="Main datacenter"
+OPTIONAL_HOST_1_TARGET="192.0.2.10"
+OPTIONAL_HOST_2_LABEL="Branch router"
+OPTIONAL_HOST_2_TARGET="branch-router.example.net"
+OPTIONAL_HOST_3_LABEL=""
+OPTIONAL_HOST_3_TARGET=""
+```
+
+Apply configuration changes with:
+
+```bash
+systemctl restart proxmox-console-dashboard.service
+```
+
+Optional overrides are available for unusual network layouts:
+
+```bash
+MONITOR_INTERFACE=""
+LINK_CAPACITY_MBPS=""
+```
+
+Leave both empty for automatic detection.
+
+## Diagnostics
+
+Test every data source without opening the TUI:
+
+```bash
+/usr/local/sbin/proxmox-console-dashboard --check
+```
+
+Inspect the service:
+
+```bash
+systemctl status proxmox-console-dashboard.service
+journalctl -u proxmox-console-dashboard.service
+```
+
+## Console behavior
+
+While the dashboard is active, kernel and terminal messages are prevented from
+overwriting the TUI. Logging itself is not disabled: messages remain available
+in the journal. Console output is restored when the service stops.
+
+The dashboard is read-only. It queries local Proxmox state but does not start,
+stop or reconfigure VMs, containers or networking.
+
+## Uninstall
+
+```bash
+/usr/local/sbin/uninstall-proxmox-console-dashboard
+```
+
+This disables the dashboard and restores the previous local-console state. The
+installed files are retained for auditing or easy reinstallation.
+
+## License
+
+MIT. You may use, copy, modify, distribute and use this project commercially.
+See [LICENSE](LICENSE).
+
+Proxmox is a trademark of Proxmox Server Solutions GmbH. This community project
+is not affiliated with or endorsed by Proxmox Server Solutions GmbH.
