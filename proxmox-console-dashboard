@@ -38,9 +38,6 @@ DEFAULTS = {
     "OPTIONAL_HOST_2_TARGET": "",
     "OPTIONAL_HOST_3_LABEL": "",
     "OPTIONAL_HOST_3_TARGET": "",
-    # Backward compatibility with the original private build.
-    "POA_TARGET": "",
-    "POA_LABEL": "Datacenter POA",
     "MONITOR_INTERFACE": "",
     "LINK_CAPACITY_MBPS": "",
 }
@@ -214,9 +211,6 @@ def configured_optional_hosts(config: dict[str, str]) -> list[tuple[str, str, st
         if target:
             hosts.append((f"host_{index}", label or f"Host {index}", target))
 
-    legacy_target = config.get("POA_TARGET", "").strip()
-    if legacy_target and not any(target == legacy_target for _, _, target in hosts):
-        hosts.append(("host_legacy_poa", config.get("POA_LABEL", "Datacenter POA") or "Datacenter POA", legacy_target))
     return hosts[:3]
 
 
@@ -1072,7 +1066,7 @@ def run_check(config: dict[str, str]) -> int:
         latency = f" ({result.latency_ms:.1f} ms)" if result.latency_ms is not None else ""
         print(f"{name}: {result.state} - {result.detail}{latency}")
     if vm_error:
-        print(f"VMs: ERRO - {vm_error}")
+        print(f"VMs: ERROR - {vm_error}")
         return 1
     print(f"VMs: {sum(1 for vm in vms if vm.status == 'running')}/{len(vms)} running")
     return 0
