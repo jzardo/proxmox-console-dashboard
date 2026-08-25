@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""Adaptive full-screen TUI for the local console of a Proxmox host."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import curses
+import json
+import locale
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+
+DEFAULTS = {
+    "UPDATE_INTERVAL": "1",
+    "PROBE_INTERVAL": "5",
+    "VM_INTERVAL": "2",
+    "INTERNET_TARGETS": "1.1.1.1 8.8.8.8",
+    "INTERNET_HTTPS_URL": "https://connectivitycheck.gstatic.com/generate_204",
+    "DNS_TEST_NAME": "example.com",
+    "OPTIONAL_HOST_1_LABEL": "",
+    "OPTIONAL_HOST_1_TARGET": "",
+    "OPTIONAL_HOST_2_LABEL": "",
+    "OPTIONAL_HOST_2_TARGET": "",
+    "OPTIONAL_HOST_3_LABEL": "",
+    "OPTIONAL_HOST_3_TARGET": "",
+    # Backward compatibility with the original private build.
+    "POA_TARGET": "",
+    "POA_LABEL": "Datacenter POA",
+    "MONITOR_INTERFACE": "",
+    "LINK_CAPACITY_MBPS": "",
+}
+
+
+def load_config(path: str) -> dict[str, str]:
+    config = dict(DEFAULTS)
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return config
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in config:
+            continue
+        try:
+            parsed = shlex.split(value.strip(), comments=True)
+            config[key] = parsed[0] if parsed else ""
+        except ValueError:
+            continue
+    return config
+
+
+def positive_float(value: str, fallback: float) -> float:
+    try:
+        result = float(value)
+        return result if result > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def run_command(arguments: list[str], timeout: float = 3.0) -> str:
+    try:
+        completed = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def human_bytes(value: float, suffix: str = "B") -> str:
+    value = max(0.0, float(value))
+    for unit in ("", "Ki", "Mi", "Gi", "Ti"):
+        if value < 1024.0 or unit == "Ti":
+            return f"{value:.0f} {unit}{suffix}" if value >= 100 else f"{value:.1f} {unit}{suffix}"
+        value /= 1024.0
+    return f"{value:.1f} Pi{suffix}"
+
+
+def human_rate(value: float) -> str:
+    return f"{human_bytes(value)}/s"
+
+
+def human_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    days, remainder = divmod(seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes = remainder // 60
+    if days:
+        return f"{days}d {hours:02d}h"
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m"
+
+
+def clamp(value: float, minimum: float = 0.0, maximum: float = 100.0) -> float:
+    return max(minimum, min(maximum, value))
+
+
+def history_window(values: Iterable[float], width: int) -> list[float]:
+    """Return the chronological tail without resampling older data.
+
+    Before the window fills, left padding makes samples enter from the right.
+    Afterwards every new sample shifts the chart by exactly one column.
+    """
+    if width <= 0:
+        return []
+    samples = list(values)[-width:]
+    return [0.0] * (width - len(samples)) + samples
+
+
+@dataclass
+class ProbeResult:
+    state: str
+    detail: str
+    latency_ms: float | None = None
+
+
+@dataclass
+class VirtualMachine:
+    vmid: int
+    kind: str
+    name: str
+    status: str
+    cpu_percent: float
+    maxcpu: int
+    memory: int
+    max_memory: int
+    uptime: int
+    net_in: int
+    net_out: int
+    template: bool
+
+
+@dataclass
+class Metrics:
+    cpu_percent: float = 0.0
+    memory_percent: float = 0.0
+    memory_used: int = 0
+    memory_total: int = 0
+    disk_percent: float = 0.0
+    load_1: float = 0.0
+    uptime: int = 0
+    rx_rate: float = 0.0
+    tx_rate: float = 0.0
+    link_percent: float = 0.0
+    network_up: bool = False
+
+
+@dataclass
+class DashboardState:
+    hostname: str
+    gateway: str
+    route_interface: str
+    uplink_interface: str
+    link_mbps: int
+    probes: dict[str, ProbeResult] = field(default_factory=dict)
+    vms: list[VirtualMachine] = field(default_factory=list)
+    vm_error: str = "Waiting for Proxmox data"
+    metrics: Metrics = field(default_factory=Metrics)
+    cpu_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    ram_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    rx_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    tx_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    last_probe: float = 0.0
+    last_vm_update: float = 0.0
+
+
+@dataclass(frozen=True)
+class NetworkDiscovery:
+    gateway: str
+    route_interface: str
+    uplink_interface: str
+    link_mbps: int
+
+
+@dataclass
+class ProbeBundle:
+    probes: dict[str, ProbeResult]
+    network: NetworkDiscovery
+
+
+def configured_optional_hosts(config: dict[str, str]) -> list[tuple[str, str, str]]:
+    hosts: list[tuple[str, str, str]] = []
+    for index in range(1, 4):
+        target = config.get(f"OPTIONAL_HOST_{index}_TARGET", "").strip()
+        label = config.get(f"OPTIONAL_HOST_{index}_LABEL", "").strip()
+        if target:
+            hosts.append((f"host_{index}", label or f"Host {index}", target))
+
+    legacy_target = config.get("POA_TARGET", "").strip()
+    if legacy_target and not any(target == legacy_target for _, _, target in hosts):
+        hosts.append(("host_legacy_poa", config.get("POA_LABEL", "Datacenter POA") or "Datacenter POA", legacy_target))
+    return hosts[:3]
+
+
+def discover_default_route() -> tuple[str, str]:
+    output = run_command(["ip", "-4", "route", "show", "default"], timeout=1.0)
+    if not output:
+        return "not found", ""
+    fields = output.splitlines()[0].split()
+    gateway = fields[fields.index("via") + 1] if "via" in fields else "not found"
+    interface = fields[fields.index("dev") + 1] if "dev" in fields else ""
+    return gateway, interface
+
+
+def discover_uplink(route_interface: str, configured: str) -> str:
+    if configured and Path(f"/sys/class/net/{configured}").is_dir():
+        return configured
+    bridge_members = Path(f"/sys/class/net/{route_interface}/brif")
+    if bridge_members.is_dir():
+        for member in sorted(bridge_members.iterdir()):
+            candidate = member.name
+            if Path(f"/sys/class/net/{candidate}/device").exists():
+                return candidate
+    return route_interface
+
+
+def discover_link_speed(interface: str, configured: str) -> int:
+    try:
+        explicit = int(configured)
+        if explicit > 0:
+            return explicit
+    except (TypeError, ValueError):
+        pass
+    try:
+        speed = int(Path(f"/sys/class/net/{interface}/speed").read_text().strip())
+        return speed if speed > 0 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def discover_network(config: dict[str, str]) -> NetworkDiscovery:
+    """Rediscover routing, uplink and capacity with no required configuration."""
+    gateway, route_interface = discover_default_route()
+    uplink = discover_uplink(route_interface, config.get("MONITOR_INTERFACE", ""))
+    link_mbps = discover_link_speed(uplink, config.get("LINK_CAPACITY_MBPS", ""))
+    return NetworkDiscovery(
+        gateway=gateway,
+        route_interface=route_interface,
+        uplink_interface=uplink or route_interface or "unavailable",
+        link_mbps=link_mbps,
+    )
+
+
+class FastSampler:
+    def __init__(self, interface: str, link_mbps: int) -> None:
+        self.interface = interface
+        self.link_mbps = link_mbps
+        self.previous_cpu = self._cpu_counters()
+        self.previous_network = self._network_counters()
+        self.previous_time = time.monotonic()
+
+    @staticmethod
+    def _cpu_counters() -> tuple[int, int]:
+        try:
+            fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+            numbers = [int(value) for value in fields]
+            idle = numbers[3] + (numbers[4] if len(numbers) > 4 else 0)
+            total = sum(numbers[:8])
+            return total, idle
+        except (OSError, ValueError, IndexError):
+            return 0, 0
+
+    def _network_counters(self) -> tuple[int, int]:
+        try:
+            base = Path(f"/sys/class/net/{self.interface}/statistics")
+            return (
+                int((base / "rx_bytes").read_text()),
+                int((base / "tx_bytes").read_text()),
+            )
+        except (OSError, ValueError):
+            return 0, 0
+
+    @staticmethod
+    def _memory() -> tuple[int, int, float]:
+        values: dict[str, int] = {}
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, raw_value = line.split(":", 1)
+                values[key] = int(raw_value.strip().split()[0]) * 1024
+        except (OSError, ValueError, IndexError):
+            return 0, 0, 0.0
+        total = values.get("MemTotal", 0)
+        available = values.get("MemAvailable", 0)
+        used = max(0, total - available)
+        percent = used * 100.0 / total if total else 0.0
+        return used, total, percent
+
+    def sample(self) -> Metrics:
+        now = time.monotonic()
+        current_cpu = self._cpu_counters()
+        current_network = self._network_counters()
+        elapsed = max(0.001, now - self.previous_time)
+
+        total_delta = current_cpu[0] - self.previous_cpu[0]
+        idle_delta = current_cpu[1] - self.previous_cpu[1]
+        cpu_percent = (total_delta - idle_delta) * 100.0 / total_delta if total_delta > 0 else 0.0
+
+        rx_delta = max(0, current_network[0] - self.previous_network[0])
+        tx_delta = max(0, current_network[1] - self.previous_network[1])
+        rx_rate = rx_delta / elapsed
+        tx_rate = tx_delta / elapsed
+        capacity = self.link_mbps * 1_000_000 / 8 if self.link_mbps else 0
+        link_percent = max(rx_rate, tx_rate) * 100.0 / capacity if capacity else 0.0
+
+        memory_used, memory_total, memory_percent = self._memory()
+        try:
+            disk = shutil.disk_usage("/")
+            disk_percent = disk.used * 100.0 / disk.total if disk.total else 0.0
+        except OSError:
+            disk_percent = 0.0
+        try:
+            load_1 = float(Path("/proc/loadavg").read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            load_1 = 0.0
+        try:
+            uptime = int(float(Path("/proc/uptime").read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            uptime = 0
+        try:
+            network_up = Path(f"/sys/class/net/{self.interface}/carrier").read_text().strip() == "1"
+        except OSError:
+            network_up = False
+
+        self.previous_cpu = current_cpu
+        self.previous_network = current_network
+        self.previous_time = now
+        return Metrics(
+            cpu_percent=clamp(cpu_percent),
+            memory_percent=clamp(memory_percent),
+            memory_used=memory_used,
+            memory_total=memory_total,
+            disk_percent=clamp(disk_percent),
+            load_1=load_1,
+            uptime=uptime,
+            rx_rate=rx_rate,
+            tx_rate=tx_rate,
+            link_percent=clamp(link_percent),
+            network_up=network_up,
+        )
+
+
+def ping_target(target: str) -> tuple[bool, float | None]:
+    if not target:
+        return False, None
+    output = run_command(["ping", "-n", "-c", "1", "-W", "1", target], timeout=2.0)
+    if not output:
+        return False, None
+    match = re.search(r"time[=<]([0-9.]+)", output)
+    return True, float(match.group(1)) if match else 0.5
+
+
+def probe_internet(config: dict[str, str]) -> ProbeResult:
+    for target in config["INTERNET_TARGETS"].split():
+        success, latency = ping_target(target)
+        if success:
+            return ProbeResult("OK", target, latency)
+    url = config["INTERNET_HTTPS_URL"]
+    if url and shutil.which("curl"):
+        code = run_command(
+            ["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}", "--max-time", "2", url],
+            timeout=3.0,
+        )
+        if code in {"200", "204", "301", "302"}:
+            return ProbeResult("OK", "HTTPS (ICMP blocked)")
+    return ProbeResult("FAIL", "no external response")
+
+
+def dns_servers() -> list[str]:
+    servers: list[str] = []
+    try:
+        for line in Path("/etc/resolv.conf").read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == "nameserver":
+                servers.append(fields[1])
+    except OSError:
+        pass
+    return servers[:3]
+
+
+def dns_server_responds(server: str, name: str, timeout: float = 1.5) -> bool:
+    """Faz uma consulta DNS A minima, sem depender do utilitario dig."""
+    try:
+        labels = name.rstrip(".").encode("idna").split(b".")
+        if not labels or any(len(label) > 63 for label in labels):
+            return False
+        transaction_id = int.from_bytes(os.urandom(2), "big")
+        header = struct.pack("!HHHHHH", transaction_id, 0x0100, 1, 0, 0, 0)
+        question_name = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+        packet = header + question_name + struct.pack("!HH", 1, 1)
+        family = socket.AF_INET6 if ":" in server else socket.AF_INET
+        destination: tuple[Any, ...] = (server, 53, 0, 0) if family == socket.AF_INET6 else (server, 53)
+        with socket.socket(family, socket.SOCK_DGRAM) as dns_socket:
+            dns_socket.settimeout(timeout)
+            dns_socket.sendto(packet, destination)
+            response, _address = dns_socket.recvfrom(4096)
+        if len(response) < 12:
+            return False
+        response_id, flags, _questions, answers, _authority, _additional = struct.unpack("!HHHHHH", response[:12])
+        return response_id == transaction_id and bool(flags & 0x8000) and (flags & 0x000F) == 0 and answers > 0
+    except (OSError, UnicodeError, ValueError, struct.error):
+        return False
+
+
+def probe_dns(config: dict[str, str]) -> ProbeResult:
+    servers = dns_servers()
+    if not servers:
+        return ProbeResult("FAIL", "no DNS server configured")
+    results: list[str] = []
+    ok_count = 0
+    for server in servers:
+        if dns_server_responds(server, config["DNS_TEST_NAME"]):
+            ok_count += 1
+            results.append(f"{server} OK")
+        else:
+            results.append(f"{server} FAIL")
+    state = "OK" if ok_count == len(servers) else "WARN" if ok_count else "FAIL"
+    return ProbeResult(state, "  ".join(results))
+
+
+def probe_simple(target: str, unconfigured_detail: str = "not configured") -> ProbeResult:
+    if not target or target == "not found":
+        return ProbeResult("CONFIG", unconfigured_detail)
+    success, latency = ping_target(target)
+    return ProbeResult("OK", target, latency) if success else ProbeResult("FAIL", f"{target} did not respond")
+
+
+def run_all_probes(config: dict[str, str]) -> ProbeBundle:
+    network = discover_network(config)
+    optional_hosts = configured_optional_hosts(config)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3 + len(optional_hosts)) as executor:
+        jobs = {
+            "internet": executor.submit(probe_internet, config),
+            "dns": executor.submit(probe_dns, config),
+            "gateway": executor.submit(probe_simple, network.gateway, "default route missing"),
+        }
+        for key, _label, target in optional_hosts:
+            jobs[key] = executor.submit(probe_simple, target)
+        probes = {name: future.result() for name, future in jobs.items()}
+    return ProbeBundle(probes=probes, network=network)
+
+
+def fetch_vms() -> tuple[list[VirtualMachine], str]:
+    output = run_command(
+        ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"],
+        timeout=4.0,
+    )
+    if not output:
+        return [], "Proxmox local API did not respond"
+    try:
+        raw_vms = json.loads(output)
+        vms = [
+            VirtualMachine(
+                vmid=int(item.get("vmid", 0)),
+                kind="LXC" if item.get("type") == "lxc" else "VM",
+                name=str(item.get("name") or f"vm-{item.get('vmid', '?')}")[:64],
+                status=str(item.get("status", "unknown")),
+                cpu_percent=clamp(float(item.get("cpu", 0.0)) * 100.0),
+                maxcpu=int(item.get("maxcpu", 0)),
+                memory=int(item.get("mem", 0)),
+                max_memory=int(item.get("maxmem", 0)),
+                uptime=int(item.get("uptime", 0)),
+                net_in=int(item.get("netin", 0)),
+                net_out=int(item.get("netout", 0)),
+                template=bool(item.get("template", 0)),
+            )
+            for item in raw_vms
+        ]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return [], "invalid response from the local API"
+    return sorted(vms, key=lambda vm: vm.vmid), ""
+
+
+class Theme:
+    NORMAL = 0
+    HEADER = 0
+    BORDER = 0
+    OK = 0
+    WARN = 0
+    ERROR = 0
+    INFO = 0
+    MUTED = 0
+    EMPHASIS = 0
+    RAM = 0
+
+    @classmethod
+    def initialise(cls) -> None:
+        cls.NORMAL = curses.A_NORMAL
+        cls.EMPHASIS = curses.A_BOLD
+        if not curses.has_colors():
+            cls.HEADER = curses.A_REVERSE | curses.A_BOLD
+            cls.BORDER = curses.A_BOLD
+            cls.OK = curses.A_BOLD
+            cls.WARN = curses.A_BOLD
+            cls.ERROR = curses.A_REVERSE
+            cls.INFO = curses.A_BOLD
+            cls.MUTED = curses.A_DIM
+            cls.RAM = curses.A_DIM
+            return
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(2, curses.COLOR_CYAN, -1)
+        curses.init_pair(3, curses.COLOR_GREEN, -1)
+        curses.init_pair(4, curses.COLOR_YELLOW, -1)
+        curses.init_pair(5, curses.COLOR_RED, -1)
+        # Cyan acts as a readable sky blue on 8/16-color Linux consoles.
+        # Navy is reserved for the header and footer background (pair 1).
+        curses.init_pair(6, curses.COLOR_CYAN, -1)
+        curses.init_pair(7, curses.COLOR_WHITE, -1)
+        # Non-bright purple stays readable without dominating a filled chart.
+        curses.init_pair(8, curses.COLOR_MAGENTA, -1)
+        cls.HEADER = curses.color_pair(1) | curses.A_BOLD
+        cls.BORDER = curses.color_pair(2)
+        cls.OK = curses.color_pair(3) | curses.A_BOLD
+        cls.WARN = curses.color_pair(4) | curses.A_BOLD
+        cls.ERROR = curses.color_pair(5) | curses.A_BOLD
+        cls.INFO = curses.color_pair(2) | curses.A_BOLD
+        cls.MUTED = curses.color_pair(6)
+        cls.EMPHASIS = curses.color_pair(7) | curses.A_BOLD
+        cls.RAM = curses.color_pair(8)
+
+
+@dataclass(frozen=True)
+class Rect:
+    y: int
+    x: int
+    h: int
+    w: int
+
+
+class Renderer:
+    def __init__(self, screen: Any) -> None:
+        self.screen = screen
+
+    def put(self, y: int, x: int, text: Any, attr: int = 0, width: int | None = None) -> None:
+        rows, columns = self.screen.getmaxyx()
+        if y < 0 or y >= rows or x < 0 or x >= columns:
+            return
+        clean = str(text).replace("\n", " ").replace("\r", " ")
+        available = columns - x - (1 if y == rows - 1 else 0)
+        if width is not None:
+            available = min(available, max(0, width))
+        if available <= 0:
+            return
+        try:
+            self.screen.addnstr(y, x, clean, available, attr)
+        except curses.error:
+            pass
+
+    def fill(self, y: int, x: int, width: int, character: str, attr: int = 0) -> None:
+        if width <= 0:
+            return
+        self.put(y, x, character * width, attr, width)
+
+    def box(self, rect: Rect, title: str) -> Rect:
+        if rect.h < 3 or rect.w < 4:
+            return Rect(rect.y, rect.x, 0, 0)
+        y, x, h, w = rect.y, rect.x, rect.h, rect.w
+        # Clear only the panel interior, avoiding a full-screen refresh while
+        # still removing stale rows when content becomes shorter.
+        for row in range(y + 1, y + h - 1):
+            self.fill(row, x + 1, w - 2, " ", Theme.NORMAL)
+        try:
+            self.screen.addch(y, x, curses.ACS_ULCORNER, Theme.BORDER)
+            self.screen.addch(y, x + w - 1, curses.ACS_URCORNER, Theme.BORDER)
+            self.screen.addch(y + h - 1, x, curses.ACS_LLCORNER, Theme.BORDER)
+            self.screen.addch(y + h - 1, x + w - 1, curses.ACS_LRCORNER, Theme.BORDER)
+            self.screen.hline(y, x + 1, curses.ACS_HLINE, w - 2, Theme.BORDER)
+            self.screen.hline(y + h - 1, x + 1, curses.ACS_HLINE, w - 2, Theme.BORDER)
+            self.screen.vline(y + 1, x, curses.ACS_VLINE, h - 2, Theme.BORDER)
+            self.screen.vline(y + 1, x + w - 1, curses.ACS_VLINE, h - 2, Theme.BORDER)
+        except curses.error:
+            pass
+        self.put(y, x + 2, f" {title} ", Theme.INFO, w - 4)
+        return Rect(y + 1, x + 1, h - 2, w - 2)
+
+    def bar(self, y: int, x: int, width: int, percent: float, attr: int) -> None:
+        if width < 3:
+            return
+        inner = width - 2
+        filled = int(round(clamp(percent) * inner / 100.0))
+        self.put(y, x, "[", Theme.MUTED)
+        if filled:
+            self.fill(y, x + 1, filled, " ", attr | curses.A_REVERSE)
+        if inner - filled:
+            self.fill(y, x + 1 + filled, inner - filled, ".", Theme.MUTED)
+        self.put(y, x + width - 1, "]", Theme.MUTED)
+
+    def badge(self, y: int, x: int, state: str, width: int = 12) -> None:
+        labels = {"OK": "ONLINE", "FAIL": "FAILED", "WARN": "WARNING", "CONFIG": "CONFIG"}
+        label = labels.get(state, state)[: max(1, width - 2)]
+        attr = state_attribute(state)
+        text = f"[{label:^{max(1, width - 2)}}]"
+        self.put(y, x, text, attr, width)
+
+    def area_chart(
+        self,
+        rect: Rect,
+        values: Iterable[float],
+        maximum: float,
+        attr: int,
+        top_label: str,
+    ) -> None:
+        if rect.h < 2 or rect.w < 12:
+            return
+        label_width = min(15, max(8, len(top_label) + 1))
+        chart_x = rect.x + label_width
+        chart_w = rect.w - label_width
+        samples = history_window(values, chart_w)
+        maximum = max(0.001, maximum)
+
+        self.put(rect.y, rect.x, top_label, attr, label_width - 1)
+        self.put(rect.y + rect.h - 1, rect.x, "0", Theme.MUTED, label_width - 1)
+        middle_row = rect.y + rect.h // 2
+        self.put(middle_row, rect.x, f"{maximum / 2:.0f}", Theme.MUTED, label_width - 1)
+
+        for row in range(rect.h):
+            threshold = maximum * (rect.h - row) / rect.h
+            y = rect.y + row
+            grid_row = row in {0, rect.h // 2, rect.h - 1}
+            for column, value in enumerate(samples):
+                if value >= threshold:
+                    self.put(y, chart_x + column, " ", attr | curses.A_REVERSE, 1)
+                elif grid_row:
+                    self.put(y, chart_x + column, ".", Theme.MUTED, 1)
+
+    @staticmethod
+    def spark(values: Iterable[float], width: int, maximum: float) -> str:
+        characters = " .:-=+*#%@"
+        if width <= 0:
+            return "".ljust(max(0, width))
+        samples = history_window(values, width)
+        maximum = max(maximum, 0.001)
+        return "".join(characters[min(len(characters) - 1, int(clamp(value / maximum, 0, 1) * (len(characters) - 1)))] for value in samples)
+
+
+def state_attribute(state: str) -> int:
+    if state == "OK" or state == "running":
+        return Theme.OK
+    if state == "FAIL":
+        return Theme.ERROR
+    if state in {"WARN", "CONFIG", "paused", "stopped"}:
+        return Theme.WARN
+    return Theme.INFO
+
+
+def metric_attribute(percent: float) -> int:
+    if percent >= 90:
+        return Theme.ERROR
+    if percent >= 70:
+        return Theme.WARN
+    return Theme.OK
+
+
+def probe_or_wait(state: DashboardState, name: str) -> ProbeResult:
+    return state.probes.get(name, ProbeResult("CONFIG", "waiting for first probe"))
+
+
+def draw_header(renderer: Renderer, state: DashboardState, width: int) -> None:
+    now = time.strftime("%d/%m/%Y  %H:%M:%S")
+    title = " PROXMOX // CONSOLE DASHBOARD "
+    renderer.fill(0, 0, width, " ", Theme.HEADER)
+    renderer.put(0, 1, title, Theme.HEADER, width - 2)
+    host = f"{state.hostname}  |  {now} " if width >= 110 else f"{state.hostname.split('.')[0]}  |  {time.strftime('%H:%M:%S')} "
+    renderer.put(0, max(1, width - len(host) - 1), host, Theme.HEADER, len(host))
+
+    online = sum(1 for vm in state.vms if vm.status == "running")
+    total = len(state.vms)
+    probe_age = int(time.monotonic() - state.last_probe) if state.last_probe else 0
+    summary = (
+        f" HOST UP {human_duration(state.metrics.uptime)}   //   "
+        f"VMs {online}/{total} RUNNING   //   "
+        f"LINK {state.uplink_interface} {state.link_mbps} Mb/s   //   "
+        f"PROBES {probe_age}s"
+    )
+    renderer.put(1, 1, summary, Theme.MUTED, width - 2)
+
+
+def draw_footer(renderer: Renderer, row: int, width: int, refresh: float) -> None:
+    renderer.fill(row, 0, width, " ", Theme.HEADER)
+    left = f" ALT+F2  LOCAL LOGIN     REFRESH {refresh:g}s "
+    right = " READ ONLY "
+    renderer.put(row, 0, left, Theme.HEADER, width)
+    renderer.put(row, max(0, width - len(right)), right, Theme.HEADER, len(right))
+
+
+def connectivity_items(state: DashboardState, config: dict[str, str]) -> list[tuple[str, ProbeResult]]:
+    items = [
+        ("INTERNET", probe_or_wait(state, "internet")),
+        ("DNS", probe_or_wait(state, "dns")),
+        (f"GATEWAY {state.gateway}", probe_or_wait(state, "gateway")),
+    ]
+    for key, label, _target in configured_optional_hosts(config):
+        items.append((label.upper(), probe_or_wait(state, key)))
+    return items
+
+
+def connectivity_panel_height(width: int, config: dict[str, str]) -> int:
+    item_count = 3 + len(configured_optional_hosts(config))
+    return 7 if width >= item_count * 25 else item_count + 2
+
+
+def draw_connectivity(renderer: Renderer, rect: Rect, state: DashboardState, config: dict[str, str]) -> None:
+    inner = renderer.box(rect, "CONNECTIVITY / LATENCY / OPTIONAL HOSTS")
+    items = [
+        *connectivity_items(state, config),
+    ]
+    if items and inner.w >= len(items) * 25 and inner.h >= 4:
+        card_width = inner.w // len(items)
+        for index, (label, result) in enumerate(items):
+            x = inner.x + index * card_width
+            width = card_width if index < len(items) - 1 else inner.x + inner.w - x
+            if index:
+                try:
+                    renderer.screen.vline(inner.y, x, curses.ACS_VLINE, inner.h, Theme.MUTED)
+                except curses.error:
+                    pass
+                x += 1
+                width -= 1
+            renderer.put(inner.y, x + 1, label, Theme.EMPHASIS, width - 2)
+            renderer.badge(inner.y + 1, x + 1, result.state, min(12, width - 2))
+            latency = f"  {result.latency_ms:.1f} ms" if result.latency_ms is not None else ""
+            renderer.put(inner.y + 2, x + 1, f"{result.detail}{latency}", Theme.MUTED, width - 2)
+    else:
+        for row, (label, result) in enumerate(items[: inner.h]):
+            y = inner.y + row
+            label_width = min(22, max(13, inner.w // 4))
+            renderer.put(y, inner.x + 1, label, Theme.EMPHASIS, label_width - 1)
+            renderer.badge(y, inner.x + label_width + 1, result.state, 11)
+            latency = f" ({result.latency_ms:.1f} ms)" if result.latency_ms is not None else ""
+            renderer.put(y, inner.x + label_width + 13, f"{result.detail}{latency}", Theme.MUTED, inner.w - label_width - 14)
+
+
+def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "HOST / CPU AND RESOURCES")
+    if inner.h <= 0:
+        return
+    metrics = state.metrics
+    cpu_attr = metric_attribute(metrics.cpu_percent)
+    headline = f"CPU {metrics.cpu_percent:5.1f}%"
+    renderer.put(inner.y, inner.x + 1, headline, cpu_attr, 13)
+    bar_x = inner.x + 15
+    bar_width = max(8, min(32, inner.w // 3))
+    renderer.bar(inner.y, bar_x, bar_width, metrics.cpu_percent, cpu_attr)
+    details_x = bar_x + bar_width + 2
+    details = (
+        f"LOAD {metrics.load_1:.2f}   RAM {metrics.memory_percent:.0f}% "
+        f"({human_bytes(metrics.memory_used)}/{human_bytes(metrics.memory_total)})   DISK {metrics.disk_percent:.0f}%"
+    )
+    renderer.put(inner.y, details_x, details, Theme.MUTED, inner.x + inner.w - details_x)
+
+    chart_height = inner.h - 3
+    if chart_height >= 8:
+        cpu_height = chart_height // 2
+        ram_height = chart_height - cpu_height
+        renderer.area_chart(
+            Rect(inner.y + 2, inner.x + 1, cpu_height, inner.w - 2),
+            state.cpu_history,
+            100.0,
+            cpu_attr,
+            "100% CPU",
+        )
+        renderer.area_chart(
+            Rect(inner.y + 2 + cpu_height, inner.x + 1, ram_height, inner.w - 2),
+            state.ram_history,
+            100.0,
+            Theme.RAM,
+            "100% RAM",
+        )
+    elif chart_height >= 2:
+        spark_width = inner.w - 13
+        renderer.put(inner.y + 2, inner.x + 1, "CPU", cpu_attr, 4)
+        renderer.put(inner.y + 2, inner.x + 6, Renderer.spark(state.cpu_history, spark_width, 100.0), cpu_attr, spark_width)
+        renderer.put(inner.y + 3, inner.x + 1, "RAM", Theme.RAM, 4)
+        renderer.put(inner.y + 3, inner.x + 6, Renderer.spark(state.ram_history, spark_width, 100.0), Theme.RAM, spark_width)
+
+
+def network_scale(values: Iterable[float]) -> float:
+    highest = max(list(values) or [0.0])
+    if highest <= 0:
+        return 1024.0
+    raw = highest * 1.2
+    exponent = 10 ** math.floor(math.log10(raw))
+    for multiplier in (1, 2, 5, 10):
+        candidate = multiplier * exponent
+        if candidate >= raw:
+            return candidate
+    return raw
+
+
+def draw_network_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "NETWORK / GATEWAY BANDWIDTH")
+    if inner.h <= 0:
+        return
+    metrics = state.metrics
+    net_state = "OK" if metrics.network_up else "FAIL"
+    renderer.badge(inner.y, inner.x + 1, net_state, 11)
+    renderer.put(
+        inner.y,
+        inner.x + 13,
+        f"{state.uplink_interface}  {state.link_mbps} Mb/s   RX {human_rate(metrics.rx_rate)}   TX {human_rate(metrics.tx_rate)}",
+        Theme.EMPHASIS,
+        inner.w - 14,
+    )
+    if inner.h >= 2:
+        renderer.bar(inner.y + 1, inner.x + 1, max(8, inner.w - 15), metrics.link_percent, metric_attribute(metrics.link_percent))
+        renderer.put(inner.y + 1, inner.x + inner.w - 12, f"{metrics.link_percent:6.2f}% link", Theme.MUTED, 11)
+
+    available = inner.h - 3
+    if available >= 6:
+        rx_height = available // 2
+        tx_height = available - rx_height
+        rx_scale = network_scale(state.rx_history)
+        tx_scale = network_scale(state.tx_history)
+        renderer.area_chart(
+            Rect(inner.y + 3, inner.x + 1, rx_height, inner.w - 2),
+            state.rx_history,
+            rx_scale,
+            Theme.INFO,
+            f"RX {human_rate(rx_scale)}",
+        )
+        renderer.area_chart(
+            Rect(inner.y + 3 + rx_height, inner.x + 1, tx_height, inner.w - 2),
+            state.tx_history,
+            tx_scale,
+            Theme.OK,
+            f"TX {human_rate(tx_scale)}",
+        )
+    elif available > 0:
+        renderer.put(inner.y + 3, inner.x + 1, Renderer.spark(state.rx_history, inner.w - 2, network_scale(state.rx_history)), Theme.INFO, inner.w - 2)
+
+
+def draw_compact_resources(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "RESOURCES / HISTORY")
+    metrics = state.metrics
+    if inner.h <= 0:
+        return
+    rows = [
+        (f"CPU {metrics.cpu_percent:5.1f}%", state.cpu_history, 100.0, metric_attribute(metrics.cpu_percent)),
+        (f"RAM {metrics.memory_percent:5.1f}%", state.ram_history, 100.0, Theme.RAM),
+        (f"RX  {human_rate(metrics.rx_rate):>10}", state.rx_history, network_scale(state.rx_history), Theme.INFO),
+        (f"TX  {human_rate(metrics.tx_rate):>10}", state.tx_history, network_scale(state.tx_history), Theme.OK),
+    ]
+    for index, (label, history, maximum, attr) in enumerate(rows[: inner.h]):
+        y = inner.y + index
+        label_width = min(18, inner.w // 3)
+        renderer.put(y, inner.x + 1, label, attr, label_width)
+        renderer.put(y, inner.x + label_width + 1, Renderer.spark(history, inner.w - label_width - 2, maximum), attr, inner.w - label_width - 2)
+
+
+def draw_vms(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    running = sum(1 for vm in state.vms if vm.status == "running")
+    templates = sum(1 for vm in state.vms if vm.template)
+    stopped = len(state.vms) - running - templates
+    title = f"VIRTUAL MACHINES / {running} RUNNING / {stopped} STOPPED / {templates} TEMPLATES"
+    inner = renderer.box(rect, title)
+    if inner.h <= 0:
+        return
+    if not state.vms:
+        renderer.put(inner.y + min(1, inner.h - 1), inner.x + 2, state.vm_error, Theme.WARN, inner.w - 4)
+        return
+
+    detailed = inner.w >= 96 and inner.h >= len(state.vms) * 2
+    row_height = 2 if detailed else 1
+    visible = min(len(state.vms), inner.h // row_height)
+    for index, vm in enumerate(state.vms[:visible]):
+        y = inner.y + index * row_height
+        status_label = "TEMPLATE" if vm.template else "RUNNING" if vm.status == "running" else "PAUSED" if vm.status == "paused" else "STOPPED"
+        status_attr = Theme.INFO if vm.template else state_attribute(vm.status)
+        memory_percent = vm.memory * 100.0 / vm.max_memory if vm.max_memory else 0.0
+        line = (
+            f"{vm.vmid:>4}  {vm.kind:<3}  {vm.name:<24.24}  "
+            f"[{status_label:^7}]  vCPU {vm.maxcpu:<2}  CPU {vm.cpu_percent:5.1f}%  "
+            f"RAM {human_bytes(vm.memory):>9}/{human_bytes(vm.max_memory):<9}  UP {human_duration(vm.uptime):>8}"
+        )
+        renderer.put(y, inner.x + 1, line, status_attr, inner.w - 2)
+        if detailed:
+            second_y = y + 1
+            renderer.put(second_y, inner.x + 8, "CPU", Theme.MUTED, 3)
+            renderer.bar(second_y, inner.x + 12, 18, vm.cpu_percent, metric_attribute(vm.cpu_percent))
+            renderer.put(second_y, inner.x + 33, "RAM", Theme.MUTED, 3)
+            renderer.bar(second_y, inner.x + 37, 18, memory_percent, metric_attribute(memory_percent))
+            network = f"TOTAL NETWORK  RX {human_bytes(vm.net_in):>9}   TX {human_bytes(vm.net_out):>9}"
+            renderer.put(second_y, inner.x + 59, network, Theme.MUTED, inner.w - 60)
+    if visible < len(state.vms):
+        renderer.put(inner.y + inner.h - 1, inner.x + 2, f"+ {len(state.vms) - visible} item(s) outside the view", Theme.WARN, inner.w - 4)
+
+
+def draw_too_small(renderer: Renderer, state: DashboardState, height: int, width: int) -> None:
+    renderer.put(0, 0, "PROXMOX DASHBOARD", Theme.HEADER, width)
+    if height > 1:
+        renderer.put(1, 0, f"CPU {state.metrics.cpu_percent:.0f}%  RX {human_rate(state.metrics.rx_rate)}  TX {human_rate(state.metrics.tx_rate)}", Theme.EMPHASIS, width)
+    if height > 2:
+        renderer.put(2, 0, "Increase the console size to view every panel.", Theme.WARN, width)
+
+
+def draw_dashboard(screen: Any, state: DashboardState, config: dict[str, str], refresh: float) -> None:
+    height, width = screen.getmaxyx()
+    renderer = Renderer(screen)
+    if height < 20 or width < 58:
+        draw_too_small(renderer, state, height, width)
+        screen.refresh()
+        return
+
+    draw_header(renderer, state, width)
+    footer_row = height - 1
+    draw_footer(renderer, footer_row, width, refresh)
+    y = 2
+
+    if width >= 100:
+        connectivity_height = connectivity_panel_height(width, config)
+        draw_connectivity(renderer, Rect(y, 0, connectivity_height, width), state, config)
+        y += connectivity_height
+        remaining = footer_row - y
+        desired_vm_height = max(7, 3 + len(state.vms) * 2)
+        vm_height = min(desired_vm_height, max(7, remaining // 2))
+        chart_height = remaining - vm_height
+        if chart_height < 7:
+            chart_height = 7
+            vm_height = max(3, remaining - chart_height)
+        left_width = width // 2
+        draw_cpu_panel(renderer, Rect(y, 0, chart_height, left_width), state)
+        draw_network_panel(renderer, Rect(y, left_width, chart_height, width - left_width), state)
+        y += chart_height
+        draw_vms(renderer, Rect(y, 0, footer_row - y, width), state)
+    else:
+        connectivity_height = connectivity_panel_height(width, config)
+        draw_connectivity(renderer, Rect(y, 0, connectivity_height, width), state, config)
+        y += connectivity_height
+        resource_height = min(8, max(5, (footer_row - y) // 2))
+        draw_compact_resources(renderer, Rect(y, 0, resource_height, width), state)
+        y += resource_height
+        draw_vms(renderer, Rect(y, 0, footer_row - y, width), state)
+
+    screen.refresh()
+
+
+def initialise_state(config: dict[str, str]) -> DashboardState:
+    network = discover_network(config)
+    return DashboardState(
+        hostname=socket.getfqdn() or socket.gethostname(),
+        gateway=network.gateway,
+        route_interface=network.route_interface,
+        uplink_interface=network.uplink_interface,
+        link_mbps=network.link_mbps,
+    )
+
+
+def curses_main(screen: Any, config: dict[str, str]) -> None:
+    locale.setlocale(locale.LC_ALL, "")
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    screen.keypad(True)
+    screen.timeout(200)
+    Theme.initialise()
+    screen.erase()
+    screen.refresh()
+
+    refresh_interval = positive_float(config["UPDATE_INTERVAL"], 1.0)
+    probe_interval = positive_float(config["PROBE_INTERVAL"], 5.0)
+    vm_interval = positive_float(config["VM_INTERVAL"], 2.0)
+    state = initialise_state(config)
+    sampler = FastSampler(state.uplink_interface, state.link_mbps)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    probe_future: concurrent.futures.Future[ProbeBundle] | None = None
+    vm_future: concurrent.futures.Future[tuple[list[VirtualMachine], str]] | None = None
+    next_sample = 0.0
+    next_probe = 0.0
+    next_vm = 0.0
+    next_draw = 0.0
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= next_sample:
+                state.metrics = sampler.sample()
+                state.cpu_history.append(state.metrics.cpu_percent)
+                state.ram_history.append(state.metrics.memory_percent)
+                state.rx_history.append(state.metrics.rx_rate)
+                state.tx_history.append(state.metrics.tx_rate)
+                next_sample = now + refresh_interval
+
+            if probe_future is not None and probe_future.done():
+                try:
+                    bundle = probe_future.result()
+                    state.probes = bundle.probes
+                    network = bundle.network
+                    if network.uplink_interface != state.uplink_interface or network.link_mbps != state.link_mbps:
+                        sampler = FastSampler(network.uplink_interface, network.link_mbps)
+                    state.gateway = network.gateway
+                    state.route_interface = network.route_interface
+                    state.uplink_interface = network.uplink_interface
+                    state.link_mbps = network.link_mbps
+                    state.last_probe = now
+                except Exception:
+                    state.probes = {"internet": ProbeResult("FAIL", "internal probe failure")}
+                probe_future = None
+            if vm_future is not None and vm_future.done():
+                try:
+                    state.vms, state.vm_error = vm_future.result()
+                    state.last_vm_update = now
+                except Exception:
+                    state.vm_error = "internal failure while reading VMs"
+                vm_future = None
+
+            if now >= next_probe and probe_future is None:
+                probe_future = executor.submit(run_all_probes, config)
+                next_probe = now + probe_interval
+            if now >= next_vm and vm_future is None:
+                vm_future = executor.submit(fetch_vms)
+                next_vm = now + vm_interval
+
+            if now >= next_draw:
+                draw_dashboard(screen, state, config, refresh_interval)
+                next_draw = now + min(0.5, refresh_interval)
+            key = screen.getch()
+            if key == curses.KEY_RESIZE:
+                screen.erase()
+                next_draw = 0.0
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def run_check(config: dict[str, str]) -> int:
+    state = initialise_state(config)
+    sampler = FastSampler(state.uplink_interface, state.link_mbps)
+    time.sleep(0.25)
+    metrics = sampler.sample()
+    bundle = run_all_probes(config)
+    probes = bundle.probes
+    state.gateway = bundle.network.gateway
+    state.uplink_interface = bundle.network.uplink_interface
+    state.link_mbps = bundle.network.link_mbps
+    vms, vm_error = fetch_vms()
+    print(f"Host: {state.hostname}")
+    print(f"Gateway: {state.gateway} via {state.uplink_interface} ({state.link_mbps} Mb/s)")
+    print(f"CPU: {metrics.cpu_percent:.1f}% | RX: {human_rate(metrics.rx_rate)} | TX: {human_rate(metrics.tx_rate)}")
+    for name, result in probes.items():
+        latency = f" ({result.latency_ms:.1f} ms)" if result.latency_ms is not None else ""
+        print(f"{name}: {result.state} - {result.detail}{latency}")
+    if vm_error:
+        print(f"VMs: ERRO - {vm_error}")
+        return 1
+    print(f"VMs: {sum(1 for vm in vms if vm.status == 'running')}/{len(vms)} running")
+    return 0
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Full-screen Proxmox console dashboard")
+    parser.add_argument("--check", action="store_true", help="test data sources without opening the TUI")
+    parser.add_argument("--config", default=os.environ.get("DASHBOARD_CONFIG", "/etc/default/proxmox-console-dashboard"))
+    return parser.parse_args()
+
+
+def request_shutdown(_signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    config = load_config(arguments.config)
+    if arguments.check:
+        return run_check(config)
+
+    os.environ.setdefault("TERM", "linux")
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    try:
+        curses.wrapper(curses_main, config)
+    except KeyboardInterrupt:
+        return 0
+    except curses.error as error:
+        print(f"Unable to start the TUI: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
