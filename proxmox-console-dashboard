@@ -243,6 +243,7 @@ class PoolEntry:
     allocated: int
     capacity: float
     health: str
+    scrub: str = "NEVER"
 
 
 @dataclass
@@ -250,6 +251,7 @@ class HardwareSnapshot:
     storages: list[StorageEntry] = field(default_factory=list)
     disks: list[DiskEntry] = field(default_factory=list)
     pools: list[PoolEntry] = field(default_factory=list)
+    cpu_temperature: float | None = None
     error: str = "Waiting for storage data"
 
 
@@ -671,6 +673,57 @@ def _local_disks() -> list[DiskEntry]:
     return disks
 
 
+def _cpu_temperature() -> float | None:
+    """Read a CPU-specific hwmon sensor without confusing it with GPU/ACPI."""
+    preferred_drivers = {"k10temp": 0, "zenpower": 0, "coretemp": 0, "cpu_thermal": 1}
+    preferred_labels = {"tctl": 0, "tdie": 0, "package id 0": 0, "cpu": 1}
+    candidates: list[tuple[int, float]] = []
+    for hwmon in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+        try:
+            driver = (hwmon / "name").read_text().strip().lower()
+        except OSError:
+            continue
+        for input_path in sorted(hwmon.glob("temp*_input")):
+            label_path = input_path.with_name(input_path.name.replace("_input", "_label"))
+            try:
+                label = label_path.read_text().strip().lower()
+            except OSError:
+                label = ""
+            if driver not in preferred_drivers and label not in preferred_labels:
+                continue
+            try:
+                temperature = float(input_path.read_text().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if -20.0 <= temperature <= 130.0:
+                priority = preferred_drivers.get(driver, 5) + preferred_labels.get(label, 2)
+                candidates.append((priority, temperature))
+    return min(candidates, default=(99, 0.0))[1] if candidates else None
+
+
+def _zfs_scrub(pool_name: str) -> str:
+    output = run_command_any_status(["zpool", "status", pool_name], timeout=4.0)
+    scan = next((line.strip()[5:].strip() for line in output.splitlines() if line.strip().startswith("scan:")), "")
+    if not scan:
+        return "NEVER"
+    lowered = scan.lower()
+    if "scrub in progress" in lowered:
+        progress = re.search(r"([0-9.]+)%\s+done", output)
+        return f"RUNNING {progress.group(1)}%" if progress else "RUNNING"
+    if "scrub repaired" in lowered:
+        completed = re.search(r"\bon\s+(.+)$", scan)
+        if completed:
+            try:
+                parsed = time.strptime(completed.group(1), "%a %b %d %H:%M:%S %Y")
+                return time.strftime("%d %b %Y", parsed).upper()
+            except ValueError:
+                pass
+        return "COMPLETED"
+    if "scrub canceled" in lowered:
+        return "CANCELED"
+    return scan[:28].upper()
+
+
 def _zfs_pools() -> list[PoolEntry]:
     output = run_command(["zpool", "list", "-Hp", "-o", "name,size,alloc,cap,health"], timeout=4.0)
     pools: list[PoolEntry] = []
@@ -686,6 +739,7 @@ def _zfs_pools() -> list[PoolEntry]:
                     allocated=int(fields[2]),
                     capacity=float(fields[3].rstrip("%")),
                     health=fields[4],
+                    scrub=_zfs_scrub(fields[0]),
                 )
             )
         except ValueError:
@@ -697,8 +751,15 @@ def fetch_hardware() -> HardwareSnapshot:
     storages = _storage_entries()
     disks = _local_disks()
     pools = _zfs_pools() if shutil.which("zpool") else []
+    cpu_temperature = _cpu_temperature()
     error = "" if storages or disks or pools else "storage data unavailable"
-    return HardwareSnapshot(storages=storages, disks=disks, pools=pools, error=error)
+    return HardwareSnapshot(
+        storages=storages,
+        disks=disks,
+        pools=pools,
+        cpu_temperature=cpu_temperature,
+        error=error,
+    )
 
 
 class Theme:
@@ -1055,12 +1116,18 @@ def draw_zfs_widget(renderer: Renderer, rect: Rect, state: DashboardState) -> No
         if inner.h > 1:
             renderer.put(inner.y + 1, inner.x + 1, "SMART remains available above", Theme.MUTED, inner.w - 2)
         return
-    for row, pool in enumerate(state.hardware.pools[: inner.h]):
+    for index, pool in enumerate(state.hardware.pools):
+        row = index * 2
+        if row >= inner.h:
+            break
         line = f"{pool.name:<12.12} {pool.health:<9.9} {pool.capacity:5.1f}%  {human_bytes(pool.allocated):>8}/{human_bytes(pool.size):<8}"
         attr = hardware_state_attr(pool.health)
         if pool.health.upper() == "ONLINE":
             attr = metric_attribute(pool.capacity)
         renderer.put(inner.y + row, inner.x + 1, line, attr, inner.w - 2)
+        if row + 1 < inner.h:
+            scrub_attr = Theme.INFO if pool.scrub not in {"NEVER", "CANCELED"} else Theme.WARN
+            renderer.put(inner.y + row + 1, inner.x + 3, f"SCRUB {pool.scrub}", scrub_attr, inner.w - 4)
 
 
 def draw_hardware_row(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
@@ -1081,7 +1148,7 @@ def draw_hardware_row(renderer: Renderer, rect: Rect, state: DashboardState) -> 
         temperature = f", {disk.temperature}C" if disk.temperature is not None else ""
         lines.append((f"DISK {Path(disk.path).name}: {disk.health}, {human_bytes(disk.size)}{temperature}", hardware_state_attr(disk.health)))
     for pool in state.hardware.pools:
-        lines.append((f"ZFS {pool.name}: {pool.health}, {pool.capacity:.0f}% used", hardware_state_attr(pool.health)))
+        lines.append((f"ZFS {pool.name}: {pool.health}, {pool.capacity:.0f}% used, scrub {pool.scrub}", hardware_state_attr(pool.health)))
     if not lines:
         lines.append((state.hardware.error or "Waiting for storage data", Theme.WARN))
     for row, (line, attr) in enumerate(lines[: inner.h]):
@@ -1100,7 +1167,9 @@ def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> Non
     bar_width = max(8, min(32, inner.w // 3))
     renderer.bar(inner.y, bar_x, bar_width, metrics.cpu_percent, cpu_attr)
     details_x = bar_x + bar_width + 2
-    details = f"LOAD {metrics.load_1:.2f}   AVAIL {human_bytes(metrics.memory_available)}"
+    cpu_temperature = state.hardware.cpu_temperature
+    temperature = f"{cpu_temperature:.0f}C" if cpu_temperature is not None else "--C"
+    details = f"LOAD {metrics.load_1:.2f}   TEMP {temperature}   AVAIL {human_bytes(metrics.memory_available)}"
     renderer.put(inner.y, details_x, details, Theme.MUTED, inner.x + inner.w - details_x)
 
     if inner.h > 1:
@@ -1112,9 +1181,11 @@ def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> Non
         renderer.put(inner.y + 1, inner.x + 1, legend, Theme.RAM_USED, inner.w - 2)
 
     chart_height = inner.h - 3
-    if chart_height >= 8:
-        cpu_height = chart_height // 2
-        ram_height = chart_height - cpu_height
+    if chart_height >= 7:
+        graph_height = chart_height - 1
+        cpu_height = graph_height // 2
+        ram_height = graph_height - cpu_height
+        gap_y = inner.y + 2 + cpu_height
         renderer.area_chart(
             Rect(inner.y + 2, inner.x + 1, cpu_height, inner.w - 2),
             state.cpu_history,
@@ -1122,8 +1193,9 @@ def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> Non
             cpu_attr,
             "100% CPU",
         )
+        renderer.fill(gap_y, inner.x + 1, inner.w - 2, " ", Theme.NORMAL)
         renderer.stacked_area_chart(
-            Rect(inner.y + 2 + cpu_height, inner.x + 1, ram_height, inner.w - 2),
+            Rect(gap_y + 1, inner.x + 1, ram_height, inner.w - 2),
             [
                 (state.ram_used_history, Theme.RAM_USED),
                 (state.ram_cache_history, Theme.RAM_CACHE),

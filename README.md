@@ -51,9 +51,10 @@ The dashboard is designed to be useful for:
 - zero to three optional monitored hosts with labels and latency;
 - smooth sliding CPU and stacked RAM history charts;
 - separate RAM layers for non-reclaimable use, Linux cache and ZFS ARC;
+- CPU temperature from CPU-specific Linux hwmon sensors;
 - Proxmox storage usage and availability widgets;
 - local disk SMART health, temperature and NVMe wear when available;
-- ZFS pool health, allocation and capacity widgets;
+- ZFS pool health, allocation, capacity and last-scrub widgets;
 - RX/TX history and live gateway-uplink utilization;
 - Proxmox VM and LXC status, CPU, RAM, uptime and network totals;
 - automatic physical-uplink and link-speed detection for Linux bridges;

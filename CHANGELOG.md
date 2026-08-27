@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 - 2026-08-27
+
+- add a clear blank row between the CPU and RAM history charts;
+- show CPU temperature from CPU-specific Linux hwmon sensors;
+- show the last completed ZFS scrub, an active scrub percentage, or `NEVER`.
+
 ## 1.1.0 - 2026-08-27
 
 - reserve tty1 earlier and suppress visual systemd boot status without losing journal logs;
