@@ -19,3 +19,4 @@ bash -n install.sh
 bash -n uninstall.sh
 systemd-analyze verify proxmox-console-dashboard.service
 ```
+

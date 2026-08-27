@@ -11,9 +11,12 @@ into a simple, glanceable view of infrastructure health.
  + CONNECTIVITY / LATENCY / OPTIONAL HOSTS ---------------------------+
  | INTERNET [ ONLINE ]   DNS [ ONLINE ]   GATEWAY [ ONLINE ]          |
  +--------------------------------------------------------------------+
+ | PROXMOX STORAGES    | LOCAL DISKS / SMART     | ZFS POOLS           |
+ | usage and state     | health, temperature     | health and capacity |
+ +--------------------------------------------------------------------+
  | HOST / CPU AND RESOURCES        | NETWORK / GATEWAY BANDWIDTH      |
  | CPU history                     | RX history                       |
- | RAM history                     | TX history                       |
+ | RAM: used + cache + ZFS ARC      | TX history                       |
  +--------------------------------------------------------------------+
  | VIRTUAL MACHINES: status, CPU, RAM, uptime and network totals      |
  +--------------------------------------------------------------------+
@@ -46,7 +49,11 @@ The dashboard is designed to be useful for:
 - automatic discovery and periodic refresh of the default gateway;
 - direct health checks for every DNS server in `/etc/resolv.conf`;
 - zero to three optional monitored hosts with labels and latency;
-- smooth sliding CPU and RAM history charts;
+- smooth sliding CPU and stacked RAM history charts;
+- separate RAM layers for non-reclaimable use, Linux cache and ZFS ARC;
+- Proxmox storage usage and availability widgets;
+- local disk SMART health, temperature and NVMe wear when available;
+- ZFS pool health, allocation and capacity widgets;
 - RX/TX history and live gateway-uplink utilization;
 - Proxmox VM and LXC status, CPU, RAM, uptime and network totals;
 - automatic physical-uplink and link-speed detection for Linux bridges;
@@ -58,8 +65,10 @@ The dashboard is designed to be useful for:
 
 - a Proxmox VE host using systemd;
 - Python 3 with the standard `curses` module;
-- standard Proxmox and Linux tools: `pvesh`, `ip`, `ping`, `systemctl`, `dmesg`
-  and `setterm`;
+- standard Proxmox and Linux tools: `pvesh`, `lsblk`, `ip`, `ping`,
+  `systemctl`, `dmesg` and `setterm`;
+- `smartctl` and `zpool` are optional; their widgets degrade gracefully when
+  SMART or ZFS is not present;
 - root access for installation.
 
 ## Installation
@@ -123,6 +132,13 @@ LINK_CAPACITY_MBPS=""
 
 Leave both empty for automatic detection.
 
+Storage, disk and SMART data refresh every 15 seconds by default. This can be
+changed independently from the one-second charts:
+
+```bash
+HARDWARE_INTERVAL=15
+```
+
 ## Diagnostics
 
 Test every data source without opening the TUI:
@@ -140,9 +156,12 @@ journalctl -u proxmox-console-dashboard.service
 
 ## Console behavior
 
-While the dashboard is active, kernel and terminal messages are prevented from
-overwriting the TUI. Logging itself is not disabled: messages remain available
-in the journal. Console output is restored when the service stops.
+The installer adds a small systemd manager drop-in with `ShowStatus=no`, starts
+the dashboard without waiting for the network or Proxmox cluster services, and
+disables kernel/terminal console forwarding while the TUI owns `tty1`. This
+prevents boot progress and late service messages from overwriting the screen.
+Logging itself is not disabled: messages remain available in the journal. The
+manager setting and console state are restored by the uninstaller.
 
 The dashboard is read-only. It queries local Proxmox state but does not start,
 stop or reconfigure VMs, containers or networking.
@@ -163,3 +182,4 @@ See [LICENSE](LICENSE).
 
 Proxmox is a trademark of Proxmox Server Solutions GmbH. This community project
 is not affiliated with or endorsed by Proxmox Server Solutions GmbH.
+

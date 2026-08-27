@@ -29,6 +29,7 @@ DEFAULTS = {
     "UPDATE_INTERVAL": "1",
     "PROBE_INTERVAL": "5",
     "VM_INTERVAL": "2",
+    "HARDWARE_INTERVAL": "15",
     "INTERNET_TARGETS": "1.1.1.1 8.8.8.8",
     "INTERNET_HTTPS_URL": "https://connectivitycheck.gstatic.com/generate_204",
     "DNS_TEST_NAME": "example.com",
@@ -89,6 +90,24 @@ def run_command(arguments: list[str], timeout: float = 3.0) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def run_command_any_status(arguments: list[str], timeout: float = 3.0) -> str:
+    """Return useful stdout even when a diagnostic tool uses status bits."""
+    try:
+        completed = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return completed.stdout.strip()
 
 
 def human_bytes(value: float, suffix: str = "B") -> str:
@@ -161,6 +180,9 @@ class Metrics:
     memory_percent: float = 0.0
     memory_used: int = 0
     memory_total: int = 0
+    memory_cache: int = 0
+    memory_arc: int = 0
+    memory_available: int = 0
     disk_percent: float = 0.0
     load_1: float = 0.0
     uptime: int = 0
@@ -180,13 +202,55 @@ class DashboardState:
     probes: dict[str, ProbeResult] = field(default_factory=dict)
     vms: list[VirtualMachine] = field(default_factory=list)
     vm_error: str = "Waiting for Proxmox data"
+    hardware: HardwareSnapshot = field(default_factory=lambda: HardwareSnapshot())
     metrics: Metrics = field(default_factory=Metrics)
     cpu_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     ram_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    ram_used_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    ram_cache_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    ram_arc_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     rx_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     tx_history: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     last_probe: float = 0.0
     last_vm_update: float = 0.0
+    last_hardware_update: float = 0.0
+
+
+@dataclass
+class StorageEntry:
+    name: str
+    kind: str
+    status: str
+    total: int
+    used: int
+    available: int
+
+
+@dataclass
+class DiskEntry:
+    path: str
+    model: str
+    size: int
+    health: str = "UNKNOWN"
+    temperature: int | None = None
+    wear_percent: int | None = None
+
+
+@dataclass
+class PoolEntry:
+    name: str
+    size: int
+    allocated: int
+    capacity: float
+    health: str
+
+
+@dataclass
+class HardwareSnapshot:
+    storages: list[StorageEntry] = field(default_factory=list)
+    disks: list[DiskEntry] = field(default_factory=list)
+    pools: list[PoolEntry] = field(default_factory=list)
+    error: str = "Waiting for storage data"
 
 
 @dataclass(frozen=True)
@@ -293,19 +357,42 @@ class FastSampler:
             return 0, 0
 
     @staticmethod
-    def _memory() -> tuple[int, int, float]:
+    def _memory() -> tuple[int, int, int, int, int, float]:
         values: dict[str, int] = {}
         try:
             for line in Path("/proc/meminfo").read_text().splitlines():
                 key, raw_value = line.split(":", 1)
                 values[key] = int(raw_value.strip().split()[0]) * 1024
         except (OSError, ValueError, IndexError):
-            return 0, 0, 0.0
+            return 0, 0, 0, 0, 0, 0.0
         total = values.get("MemTotal", 0)
+        free = values.get("MemFree", 0)
         available = values.get("MemAvailable", 0)
-        used = max(0, total - available)
+        cache = max(
+            0,
+            values.get("Buffers", 0)
+            + values.get("Cached", 0)
+            + values.get("SReclaimable", 0)
+            - values.get("Shmem", 0),
+        )
+        arc = 0
+        try:
+            for line in Path("/proc/spl/kstat/zfs/arcstats").read_text().splitlines():
+                fields = line.split()
+                if len(fields) >= 3 and fields[0] == "size":
+                    arc = int(fields[2])
+                    break
+        except (OSError, ValueError):
+            pass
+
+        # Linux page cache and ZFS ARC are reclaimable categories.  Clamp them
+        # before deriving non-reclaimable use so the stacked chart can never
+        # exceed physical RAM, even during a racing /proc snapshot.
+        arc = min(max(0, arc), total)
+        cache = min(cache, max(0, total - arc))
+        used = max(0, total - free - cache - arc)
         percent = used * 100.0 / total if total else 0.0
-        return used, total, percent
+        return used, cache, arc, available, total, percent
 
     def sample(self) -> Metrics:
         now = time.monotonic()
@@ -324,7 +411,7 @@ class FastSampler:
         capacity = self.link_mbps * 1_000_000 / 8 if self.link_mbps else 0
         link_percent = max(rx_rate, tx_rate) * 100.0 / capacity if capacity else 0.0
 
-        memory_used, memory_total, memory_percent = self._memory()
+        memory_used, memory_cache, memory_arc, memory_available, memory_total, memory_percent = self._memory()
         try:
             disk = shutil.disk_usage("/")
             disk_percent = disk.used * 100.0 / disk.total if disk.total else 0.0
@@ -351,6 +438,9 @@ class FastSampler:
             memory_percent=clamp(memory_percent),
             memory_used=memory_used,
             memory_total=memory_total,
+            memory_cache=memory_cache,
+            memory_arc=memory_arc,
+            memory_available=memory_available,
             disk_percent=clamp(disk_percent),
             load_1=load_1,
             uptime=uptime,
@@ -492,6 +582,125 @@ def fetch_vms() -> tuple[list[VirtualMachine], str]:
     return sorted(vms, key=lambda vm: vm.vmid), ""
 
 
+def _storage_entries() -> list[StorageEntry]:
+    node = socket.gethostname().split(".")[0]
+    output = run_command(
+        ["pvesh", "get", f"/nodes/{node}/storage", "--output-format", "json"],
+        timeout=5.0,
+    )
+    if not output:
+        return []
+    try:
+        items = json.loads(output)
+        entries = [
+            StorageEntry(
+                name=str(item.get("storage", "unknown")),
+                kind=str(item.get("type", "unknown")),
+                status=str(
+                    item.get("status")
+                    or ("active" if int(item.get("active", 0) or 0) else "inactive")
+                ),
+                total=int(item.get("total", 0) or 0),
+                used=int(item.get("used", 0) or 0),
+                available=int(item.get("avail", 0) or 0),
+            )
+            for item in items
+        ]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+    return sorted(entries, key=lambda entry: entry.name)
+
+
+def _smart_details(path: str) -> tuple[str, int | None, int | None]:
+    if not shutil.which("smartctl"):
+        return "UNKNOWN", None, None
+    output = run_command_any_status(["smartctl", "-j", "-H", "-A", path], timeout=6.0)
+    if not output:
+        return "UNKNOWN", None, None
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError:
+        return "UNKNOWN", None, None
+
+    passed = data.get("smart_status", {}).get("passed")
+    health = "OK" if passed is True else "FAIL" if passed is False else "UNKNOWN"
+    temperature = data.get("temperature", {}).get("current")
+    nvme = data.get("nvme_smart_health_information_log", {})
+    if temperature is None:
+        temperature = nvme.get("temperature")
+    wear = nvme.get("percentage_used")
+    try:
+        temperature = int(temperature) if temperature is not None else None
+    except (TypeError, ValueError):
+        temperature = None
+    try:
+        wear = int(wear) if wear is not None else None
+    except (TypeError, ValueError):
+        wear = None
+    return health, temperature, wear
+
+
+def _local_disks() -> list[DiskEntry]:
+    output = run_command(
+        ["lsblk", "--json", "--bytes", "--output", "PATH,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN"],
+        timeout=4.0,
+    )
+    if not output:
+        return []
+    try:
+        devices = json.loads(output).get("blockdevices", [])
+    except (json.JSONDecodeError, AttributeError):
+        return []
+    disks: list[DiskEntry] = []
+    for item in devices:
+        if item.get("type") != "disk" or not item.get("path"):
+            continue
+        path = str(item["path"])
+        block_name = Path(path).name
+        # ZFS volumes appear as /dev/zd* disks in lsblk but are VM block
+        # devices, not local hardware and must never be sent to smartctl.
+        if not Path(f"/sys/class/block/{block_name}/device").exists():
+            continue
+        health, temperature, wear = _smart_details(path)
+        model = str(item.get("model") or item.get("serial") or Path(path).name).strip()
+        try:
+            size = int(item.get("size", 0) or 0)
+        except (TypeError, ValueError):
+            size = 0
+        disks.append(DiskEntry(path, model[:28], size, health, temperature, wear))
+    return disks
+
+
+def _zfs_pools() -> list[PoolEntry]:
+    output = run_command(["zpool", "list", "-Hp", "-o", "name,size,alloc,cap,health"], timeout=4.0)
+    pools: list[PoolEntry] = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        try:
+            pools.append(
+                PoolEntry(
+                    name=fields[0],
+                    size=int(fields[1]),
+                    allocated=int(fields[2]),
+                    capacity=float(fields[3].rstrip("%")),
+                    health=fields[4],
+                )
+            )
+        except ValueError:
+            continue
+    return pools
+
+
+def fetch_hardware() -> HardwareSnapshot:
+    storages = _storage_entries()
+    disks = _local_disks()
+    pools = _zfs_pools() if shutil.which("zpool") else []
+    error = "" if storages or disks or pools else "storage data unavailable"
+    return HardwareSnapshot(storages=storages, disks=disks, pools=pools, error=error)
+
+
 class Theme:
     NORMAL = 0
     HEADER = 0
@@ -502,7 +711,9 @@ class Theme:
     INFO = 0
     MUTED = 0
     EMPHASIS = 0
-    RAM = 0
+    RAM_USED = 0
+    RAM_CACHE = 0
+    RAM_ARC = 0
 
     @classmethod
     def initialise(cls) -> None:
@@ -516,7 +727,9 @@ class Theme:
             cls.ERROR = curses.A_REVERSE
             cls.INFO = curses.A_BOLD
             cls.MUTED = curses.A_DIM
-            cls.RAM = curses.A_DIM
+            cls.RAM_USED = curses.A_BOLD
+            cls.RAM_CACHE = curses.A_DIM
+            cls.RAM_ARC = curses.A_DIM
             return
         curses.start_color()
         try:
@@ -532,8 +745,9 @@ class Theme:
         # Navy is reserved for the header and footer background (pair 1).
         curses.init_pair(6, curses.COLOR_CYAN, -1)
         curses.init_pair(7, curses.COLOR_WHITE, -1)
-        # Non-bright purple stays readable without dominating a filled chart.
-        curses.init_pair(8, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(8, curses.COLOR_WHITE, -1)
+        curses.init_pair(9, curses.COLOR_CYAN, -1)
+        curses.init_pair(10, curses.COLOR_GREEN, -1)
         cls.HEADER = curses.color_pair(1) | curses.A_BOLD
         cls.BORDER = curses.color_pair(2)
         cls.OK = curses.color_pair(3) | curses.A_BOLD
@@ -542,7 +756,10 @@ class Theme:
         cls.INFO = curses.color_pair(2) | curses.A_BOLD
         cls.MUTED = curses.color_pair(6)
         cls.EMPHASIS = curses.color_pair(7) | curses.A_BOLD
-        cls.RAM = curses.color_pair(8)
+        # A subdued neutral/cyan/green stack keeps the large RAM chart calm.
+        cls.RAM_USED = curses.color_pair(8) | curses.A_DIM
+        cls.RAM_CACHE = curses.color_pair(9) | curses.A_DIM
+        cls.RAM_ARC = curses.color_pair(10) | curses.A_DIM
 
 
 @dataclass(frozen=True)
@@ -649,6 +866,41 @@ class Renderer:
                 elif grid_row:
                     self.put(y, chart_x + column, ".", Theme.MUTED, 1)
 
+    def stacked_area_chart(
+        self,
+        rect: Rect,
+        series: list[tuple[Iterable[float], int]],
+        maximum: float,
+        top_label: str,
+    ) -> None:
+        if rect.h < 2 or rect.w < 12:
+            return
+        label_width = min(15, max(8, len(top_label) + 1))
+        chart_x = rect.x + label_width
+        chart_w = rect.w - label_width
+        windows = [(history_window(values, chart_w), attr) for values, attr in series]
+        maximum = max(0.001, maximum)
+        self.put(rect.y, rect.x, top_label, Theme.RAM_USED, label_width - 1)
+        self.put(rect.y + rect.h - 1, rect.x, "0", Theme.MUTED, label_width - 1)
+        self.put(rect.y + rect.h // 2, rect.x, f"{maximum / 2:.0f}", Theme.MUTED, label_width - 1)
+
+        for row in range(rect.h):
+            level = maximum * (rect.h - row - 0.5) / rect.h
+            y = rect.y + row
+            grid_row = row in {0, rect.h // 2, rect.h - 1}
+            for column in range(chart_w):
+                cumulative = 0.0
+                cell_attr = 0
+                for samples, attr in windows:
+                    cumulative += max(0.0, samples[column])
+                    if level <= cumulative:
+                        cell_attr = attr
+                        break
+                if cell_attr:
+                    self.put(y, chart_x + column, " ", cell_attr | curses.A_REVERSE, 1)
+                elif grid_row:
+                    self.put(y, chart_x + column, ".", Theme.MUTED, 1)
+
     @staticmethod
     def spark(values: Iterable[float], width: int, maximum: float) -> str:
         characters = " .:-=+*#%@"
@@ -722,7 +974,7 @@ def connectivity_items(state: DashboardState, config: dict[str, str]) -> list[tu
 
 def connectivity_panel_height(width: int, config: dict[str, str]) -> int:
     item_count = 3 + len(configured_optional_hosts(config))
-    return 7 if width >= item_count * 25 else item_count + 2
+    return 5 if width >= item_count * 25 else item_count + 2
 
 
 def draw_connectivity(renderer: Renderer, rect: Rect, state: DashboardState, config: dict[str, str]) -> None:
@@ -730,7 +982,7 @@ def draw_connectivity(renderer: Renderer, rect: Rect, state: DashboardState, con
     items = [
         *connectivity_items(state, config),
     ]
-    if items and inner.w >= len(items) * 25 and inner.h >= 4:
+    if items and inner.w >= len(items) * 25 and inner.h >= 3:
         card_width = inner.w // len(items)
         for index, (label, result) in enumerate(items):
             x = inner.x + index * card_width
@@ -756,6 +1008,86 @@ def draw_connectivity(renderer: Renderer, rect: Rect, state: DashboardState, con
             renderer.put(y, inner.x + label_width + 13, f"{result.detail}{latency}", Theme.MUTED, inner.w - label_width - 14)
 
 
+def usage_percent(used: int, total: int) -> float:
+    return clamp(used * 100.0 / total) if total else 0.0
+
+
+def hardware_state_attr(state: str) -> int:
+    normalized = state.upper()
+    if normalized in {"OK", "ONLINE", "ACTIVE", "AVAILABLE", "HEALTHY"}:
+        return Theme.OK
+    if normalized in {"FAIL", "FAILED", "FAULTED", "UNAVAIL", "OFFLINE"}:
+        return Theme.ERROR
+    return Theme.WARN
+
+
+def draw_storage_widget(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "PROXMOX STORAGES")
+    if not state.hardware.storages:
+        renderer.put(inner.y, inner.x + 1, state.hardware.error or "No storages reported", Theme.WARN, inner.w - 2)
+        return
+    for row, storage in enumerate(state.hardware.storages[: inner.h]):
+        percent = usage_percent(storage.used, storage.total)
+        status_attr = hardware_state_attr(storage.status)
+        line = f"{storage.name:<13.13} {storage.kind:<9.9} {percent:5.1f}%  {human_bytes(storage.used):>8}/{human_bytes(storage.total):<8}"
+        renderer.put(inner.y + row, inner.x + 1, line, status_attr if storage.status != "active" else metric_attribute(percent), inner.w - 2)
+
+
+def draw_disk_widget(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "LOCAL DISKS / SMART")
+    if not state.hardware.disks:
+        renderer.put(inner.y, inner.x + 1, "No local disks reported", Theme.WARN, inner.w - 2)
+        return
+    for row, disk in enumerate(state.hardware.disks[: inner.h]):
+        temperature = f"{disk.temperature}C" if disk.temperature is not None else "--C"
+        wear = f"wear {disk.wear_percent}%" if disk.wear_percent is not None else ""
+        line = f"{Path(disk.path).name:<8} {disk.model:<17.17} {human_bytes(disk.size):>8} {temperature:>4} {wear}"
+        attr = hardware_state_attr(disk.health)
+        if disk.temperature is not None and disk.temperature >= 60:
+            attr = Theme.ERROR if disk.temperature >= 70 else Theme.WARN
+        renderer.put(inner.y + row, inner.x + 1, line, attr, inner.w - 2)
+
+
+def draw_zfs_widget(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    inner = renderer.box(rect, "ZFS POOLS")
+    if not state.hardware.pools:
+        renderer.put(inner.y, inner.x + 1, "ZFS not present", Theme.MUTED, inner.w - 2)
+        if inner.h > 1:
+            renderer.put(inner.y + 1, inner.x + 1, "SMART remains available above", Theme.MUTED, inner.w - 2)
+        return
+    for row, pool in enumerate(state.hardware.pools[: inner.h]):
+        line = f"{pool.name:<12.12} {pool.health:<9.9} {pool.capacity:5.1f}%  {human_bytes(pool.allocated):>8}/{human_bytes(pool.size):<8}"
+        attr = hardware_state_attr(pool.health)
+        if pool.health.upper() == "ONLINE":
+            attr = metric_attribute(pool.capacity)
+        renderer.put(inner.y + row, inner.x + 1, line, attr, inner.w - 2)
+
+
+def draw_hardware_row(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
+    if rect.w >= 105:
+        first = rect.w * 36 // 100
+        second = rect.w * 35 // 100
+        draw_storage_widget(renderer, Rect(rect.y, rect.x, rect.h, first), state)
+        draw_disk_widget(renderer, Rect(rect.y, rect.x + first, rect.h, second), state)
+        draw_zfs_widget(renderer, Rect(rect.y, rect.x + first + second, rect.h, rect.w - first - second), state)
+        return
+
+    inner = renderer.box(rect, "STORAGE / DISKS / ZFS")
+    lines: list[tuple[str, int]] = []
+    for storage in state.hardware.storages:
+        percent = usage_percent(storage.used, storage.total)
+        lines.append((f"STORAGE {storage.name}: {percent:.0f}% ({human_bytes(storage.used)}/{human_bytes(storage.total)})", metric_attribute(percent)))
+    for disk in state.hardware.disks:
+        temperature = f", {disk.temperature}C" if disk.temperature is not None else ""
+        lines.append((f"DISK {Path(disk.path).name}: {disk.health}, {human_bytes(disk.size)}{temperature}", hardware_state_attr(disk.health)))
+    for pool in state.hardware.pools:
+        lines.append((f"ZFS {pool.name}: {pool.health}, {pool.capacity:.0f}% used", hardware_state_attr(pool.health)))
+    if not lines:
+        lines.append((state.hardware.error or "Waiting for storage data", Theme.WARN))
+    for row, (line, attr) in enumerate(lines[: inner.h]):
+        renderer.put(inner.y + row, inner.x + 1, line, attr, inner.w - 2)
+
+
 def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> None:
     inner = renderer.box(rect, "HOST / CPU AND RESOURCES")
     if inner.h <= 0:
@@ -768,11 +1100,16 @@ def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> Non
     bar_width = max(8, min(32, inner.w // 3))
     renderer.bar(inner.y, bar_x, bar_width, metrics.cpu_percent, cpu_attr)
     details_x = bar_x + bar_width + 2
-    details = (
-        f"LOAD {metrics.load_1:.2f}   RAM {metrics.memory_percent:.0f}% "
-        f"({human_bytes(metrics.memory_used)}/{human_bytes(metrics.memory_total)})   DISK {metrics.disk_percent:.0f}%"
-    )
+    details = f"LOAD {metrics.load_1:.2f}   AVAIL {human_bytes(metrics.memory_available)}"
     renderer.put(inner.y, details_x, details, Theme.MUTED, inner.x + inner.w - details_x)
+
+    if inner.h > 1:
+        legend = (
+            f"RAM: USE {human_bytes(metrics.memory_used)}  "
+            f"CACHE {human_bytes(metrics.memory_cache)}  "
+            f"ZFS ARC {human_bytes(metrics.memory_arc)}  / {human_bytes(metrics.memory_total)}"
+        )
+        renderer.put(inner.y + 1, inner.x + 1, legend, Theme.RAM_USED, inner.w - 2)
 
     chart_height = inner.h - 3
     if chart_height >= 8:
@@ -785,19 +1122,22 @@ def draw_cpu_panel(renderer: Renderer, rect: Rect, state: DashboardState) -> Non
             cpu_attr,
             "100% CPU",
         )
-        renderer.area_chart(
+        renderer.stacked_area_chart(
             Rect(inner.y + 2 + cpu_height, inner.x + 1, ram_height, inner.w - 2),
-            state.ram_history,
+            [
+                (state.ram_used_history, Theme.RAM_USED),
+                (state.ram_cache_history, Theme.RAM_CACHE),
+                (state.ram_arc_history, Theme.RAM_ARC),
+            ],
             100.0,
-            Theme.RAM,
             "100% RAM",
         )
     elif chart_height >= 2:
         spark_width = inner.w - 13
         renderer.put(inner.y + 2, inner.x + 1, "CPU", cpu_attr, 4)
         renderer.put(inner.y + 2, inner.x + 6, Renderer.spark(state.cpu_history, spark_width, 100.0), cpu_attr, spark_width)
-        renderer.put(inner.y + 3, inner.x + 1, "RAM", Theme.RAM, 4)
-        renderer.put(inner.y + 3, inner.x + 6, Renderer.spark(state.ram_history, spark_width, 100.0), Theme.RAM, spark_width)
+        renderer.put(inner.y + 3, inner.x + 1, "RAM", Theme.RAM_USED, 4)
+        renderer.put(inner.y + 3, inner.x + 6, Renderer.spark(state.ram_history, spark_width, 100.0), Theme.RAM_USED, spark_width)
 
 
 def network_scale(values: Iterable[float]) -> float:
@@ -862,7 +1202,7 @@ def draw_compact_resources(renderer: Renderer, rect: Rect, state: DashboardState
         return
     rows = [
         (f"CPU {metrics.cpu_percent:5.1f}%", state.cpu_history, 100.0, metric_attribute(metrics.cpu_percent)),
-        (f"RAM {metrics.memory_percent:5.1f}%", state.ram_history, 100.0, Theme.RAM),
+        (f"RAM {sum((metrics.memory_used, metrics.memory_cache, metrics.memory_arc)) * 100.0 / metrics.memory_total if metrics.memory_total else 0:5.1f}%", state.ram_history, 100.0, Theme.RAM_USED),
         (f"RX  {human_rate(metrics.rx_rate):>10}", state.rx_history, network_scale(state.rx_history), Theme.INFO),
         (f"TX  {human_rate(metrics.tx_rate):>10}", state.tx_history, network_scale(state.tx_history), Theme.OK),
     ]
@@ -936,6 +1276,9 @@ def draw_dashboard(screen: Any, state: DashboardState, config: dict[str, str], r
         connectivity_height = connectivity_panel_height(width, config)
         draw_connectivity(renderer, Rect(y, 0, connectivity_height, width), state, config)
         y += connectivity_height
+        hardware_height = 6 if footer_row - y >= 16 else 5
+        draw_hardware_row(renderer, Rect(y, 0, hardware_height, width), state)
+        y += hardware_height
         remaining = footer_row - y
         desired_vm_height = max(7, 3 + len(state.vms) * 2)
         vm_height = min(desired_vm_height, max(7, remaining // 2))
@@ -952,6 +1295,9 @@ def draw_dashboard(screen: Any, state: DashboardState, config: dict[str, str], r
         connectivity_height = connectivity_panel_height(width, config)
         draw_connectivity(renderer, Rect(y, 0, connectivity_height, width), state, config)
         y += connectivity_height
+        hardware_height = 5
+        draw_hardware_row(renderer, Rect(y, 0, hardware_height, width), state)
+        y += hardware_height
         resource_height = min(8, max(5, (footer_row - y) // 2))
         draw_compact_resources(renderer, Rect(y, 0, resource_height, width), state)
         y += resource_height
@@ -986,14 +1332,17 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
     refresh_interval = positive_float(config["UPDATE_INTERVAL"], 1.0)
     probe_interval = positive_float(config["PROBE_INTERVAL"], 5.0)
     vm_interval = positive_float(config["VM_INTERVAL"], 2.0)
+    hardware_interval = positive_float(config["HARDWARE_INTERVAL"], 15.0)
     state = initialise_state(config)
     sampler = FastSampler(state.uplink_interface, state.link_mbps)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
     probe_future: concurrent.futures.Future[ProbeBundle] | None = None
     vm_future: concurrent.futures.Future[tuple[list[VirtualMachine], str]] | None = None
+    hardware_future: concurrent.futures.Future[HardwareSnapshot] | None = None
     next_sample = 0.0
     next_probe = 0.0
     next_vm = 0.0
+    next_hardware = 0.0
     next_draw = 0.0
 
     try:
@@ -1002,7 +1351,14 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
             if now >= next_sample:
                 state.metrics = sampler.sample()
                 state.cpu_history.append(state.metrics.cpu_percent)
-                state.ram_history.append(state.metrics.memory_percent)
+                total = state.metrics.memory_total
+                used_percent = state.metrics.memory_used * 100.0 / total if total else 0.0
+                cache_percent = state.metrics.memory_cache * 100.0 / total if total else 0.0
+                arc_percent = state.metrics.memory_arc * 100.0 / total if total else 0.0
+                state.ram_used_history.append(used_percent)
+                state.ram_cache_history.append(cache_percent)
+                state.ram_arc_history.append(arc_percent)
+                state.ram_history.append(clamp(used_percent + cache_percent + arc_percent))
                 state.rx_history.append(state.metrics.rx_rate)
                 state.tx_history.append(state.metrics.tx_rate)
                 next_sample = now + refresh_interval
@@ -1029,6 +1385,13 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
                 except Exception:
                     state.vm_error = "internal failure while reading VMs"
                 vm_future = None
+            if hardware_future is not None and hardware_future.done():
+                try:
+                    state.hardware = hardware_future.result()
+                    state.last_hardware_update = now
+                except Exception:
+                    state.hardware.error = "internal failure while reading storage"
+                hardware_future = None
 
             if now >= next_probe and probe_future is None:
                 probe_future = executor.submit(run_all_probes, config)
@@ -1036,6 +1399,9 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
             if now >= next_vm and vm_future is None:
                 vm_future = executor.submit(fetch_vms)
                 next_vm = now + vm_interval
+            if now >= next_hardware and hardware_future is None:
+                hardware_future = executor.submit(fetch_hardware)
+                next_hardware = now + hardware_interval
 
             if now >= next_draw:
                 draw_dashboard(screen, state, config, refresh_interval)
@@ -1059,6 +1425,7 @@ def run_check(config: dict[str, str]) -> int:
     state.uplink_interface = bundle.network.uplink_interface
     state.link_mbps = bundle.network.link_mbps
     vms, vm_error = fetch_vms()
+    hardware = fetch_hardware()
     print(f"Host: {state.hostname}")
     print(f"Gateway: {state.gateway} via {state.uplink_interface} ({state.link_mbps} Mb/s)")
     print(f"CPU: {metrics.cpu_percent:.1f}% | RX: {human_rate(metrics.rx_rate)} | TX: {human_rate(metrics.tx_rate)}")
@@ -1069,13 +1436,16 @@ def run_check(config: dict[str, str]) -> int:
         print(f"VMs: ERROR - {vm_error}")
         return 1
     print(f"VMs: {sum(1 for vm in vms if vm.status == 'running')}/{len(vms)} running")
+    print(f"Storage: {len(hardware.storages)} storages | {len(hardware.disks)} disks | {len(hardware.pools)} ZFS pools")
     return 0
 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Full-screen Proxmox console dashboard")
     parser.add_argument("--check", action="store_true", help="test data sources without opening the TUI")
-    parser.add_argument("--config", default=os.environ.get("DASHBOARD_CONFIG", "/etc/default/proxmox-console-dashboard"))
+    legacy_config = "/etc/default/proxmox-status-dashboard"
+    default_config = legacy_config if Path(legacy_config).exists() else "/etc/default/proxmox-console-dashboard"
+    parser.add_argument("--config", default=os.environ.get("DASHBOARD_CONFIG", default_config))
     return parser.parse_args()
 
 
@@ -1104,3 +1474,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

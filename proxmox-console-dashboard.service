@@ -1,15 +1,17 @@
 [Unit]
 Description=Proxmox Console Dashboard on tty1
 Documentation=file:/usr/local/share/doc/proxmox-console-dashboard/README.md
-Wants=network-online.target
-After=network-online.target pve-cluster.service
+Wants=network.target
+After=local-fs.target systemd-vconsole-setup.service
+Before=getty.target
 Conflicts=getty@tty1.service
 
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/dmesg --console-off
-ExecStartPre=-/usr/bin/setterm --term linux --msg off
+ExecStartPre=-/usr/bin/setterm --term linux --msg off --blank 0 --powersave off --cursor off
 ExecStart=/usr/local/sbin/proxmox-console-dashboard
+ExecStopPost=-/usr/bin/setterm --term linux --msg on --cursor on
 ExecStopPost=/usr/bin/dmesg --console-on
 Restart=always
 RestartSec=2
@@ -32,3 +34,4 @@ KillMode=control-group
 
 [Install]
 WantedBy=multi-user.target
+

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 - 2026-08-27
+
+- reserve tty1 earlier and suppress visual systemd boot status without losing journal logs;
+- add Proxmox storage, local disk/SMART and ZFS pool widgets;
+- replace the violet RAM chart with a subdued stacked used/cache/ZFS ARC view;
+- keep the new hardware row adaptive on wide and compact consoles.
+
 ## 1.0.0 - 2026-08-25
 
 - Initial public release.
@@ -9,3 +16,4 @@
 - VM and LXC resource table.
 - Automatic gateway, DNS, uplink and link-speed discovery.
 - Clean `tty1` output with local login preserved on `tty2`.
+
