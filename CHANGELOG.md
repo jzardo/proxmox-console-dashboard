@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 - 2026-09-02
+
+- add an adaptive Matrix-style ASCII screensaver after configurable keyboard inactivity;
+- default to five minutes; set `SCREENSAVER_TIMEOUT=0` to disable;
+- consume the wake key and return to the dashboard, including Ctrl+C while asleep;
+- continue collecting metrics and chart history during the animation;
+- handle terminal resizing without waking or losing history; limit animation to 10 FPS.
+
 ## 1.1.1 - 2026-08-27
 
 - add a clear blank row between the CPU and RAM history charts;
@@ -22,4 +30,3 @@
 - VM and LXC resource table.
 - Automatic gateway, DNS, uplink and link-speed discovery.
 - Clean `tty1` output with local login preserved on `tty2`.
-

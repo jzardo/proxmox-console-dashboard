@@ -157,6 +157,32 @@ journalctl -u proxmox-console-dashboard.service
 
 ## Console behavior
 
+### Matrix screensaver
+
+After five minutes without keyboard input, the console displays green ASCII
+digital rain. Press any key to return; the wake key is consumed, including
+Ctrl+C while the screensaver is active. Metrics and history keep updating in
+the background. Resizing the terminal adapts the animation without waking it.
+The animation works on the local Linux console and over SSH, with no extra
+packages, and is limited to 10 frames per second.
+
+Set the inactivity delay (seconds) in `/etc/default/proxmox-console-dashboard`:
+
+```bash
+SCREENSAVER_TIMEOUT=300
+```
+
+Use `0` to disable it. Invalid or negative values fall back to 300 seconds.
+For installations retaining `/etc/default/proxmox-status-dashboard`, edit that
+legacy file instead: it takes precedence unless `--config` or `DASHBOARD_CONFIG`
+selects another file. Restart the dashboard service to apply changes.
+
+This is a visual screensaver, not a security lock. A modifier key alone (such as
+Shift) may not generate terminal input; press a letter, arrow or other normal
+key. Ctrl+C still exits a dashboard launched over SSH when it is already awake.
+
+### Boot and logging
+
 The installer adds a small systemd manager drop-in with `ShowStatus=no`, starts
 the dashboard without waiting for the network or Proxmox cluster services, and
 disables kernel/terminal console forwarding while the TUI owns `tty1`. This
@@ -183,4 +209,3 @@ See [LICENSE](LICENSE).
 
 Proxmox is a trademark of Proxmox Server Solutions GmbH. This community project
 is not affiliated with or endorsed by Proxmox Server Solutions GmbH.
-

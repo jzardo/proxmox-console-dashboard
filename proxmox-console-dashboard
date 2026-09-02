@@ -10,6 +10,7 @@ import json
 import locale
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -30,6 +31,7 @@ DEFAULTS = {
     "PROBE_INTERVAL": "5",
     "VM_INTERVAL": "2",
     "HARDWARE_INTERVAL": "15",
+    "SCREENSAVER_TIMEOUT": "300",
     "INTERNET_TARGETS": "1.1.1.1 8.8.8.8",
     "INTERNET_HTTPS_URL": "https://connectivitycheck.gstatic.com/generate_204",
     "DNS_TEST_NAME": "example.com",
@@ -73,6 +75,84 @@ def positive_float(value: str, fallback: float) -> float:
         return result if result > 0 else fallback
     except (TypeError, ValueError):
         return fallback
+
+
+def screensaver_timeout(value: str) -> float:
+    """Seconds of keyboard inactivity; zero disables, invalid values use 5 min."""
+    try:
+        result = float(value)
+        return result if math.isfinite(result) and result >= 0 else 300.0
+    except (TypeError, ValueError):
+        return 300.0
+
+
+@dataclass
+class IdleTimer:
+    timeout: float
+    last_activity: float
+    active: bool = False
+
+    def update(self, now: float, key: int = -1) -> bool:
+        if key != -1 and key != curses.KEY_RESIZE:
+            self.last_activity = now
+            self.active = False
+        elif self.timeout > 0 and now - self.last_activity >= self.timeout:
+            self.active = True
+        return self.active
+
+
+@dataclass
+class MatrixDrop:
+    x: int
+    head: float
+    speed: float
+    glyphs: deque[str]
+
+
+class MatrixScreensaver:
+    """ASCII digital rain, compatible with the Linux console and SSH terminals."""
+
+    GLYPHS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ@#$%&*+=<>"
+    FRAME_INTERVAL = 0.1
+
+    def __init__(self) -> None:
+        self.rng = random.Random()
+        self.size = (0, 0)
+        self.last_frame: float | None = None
+        self.drops: list[MatrixDrop] = []
+
+    def draw(self, screen: Any, now: float) -> None:
+        height, width = screen.getmaxyx()
+        if (height, width) != self.size:
+            self.size = (height, width)
+            self.drops = [
+                MatrixDrop(x, self.rng.uniform(-height, height), self.rng.uniform(3, 10),
+                           deque(self.rng.choice(self.GLYPHS) for _ in range(self.rng.randint(6, 18))))
+                for x in range(1, max(1, width - 1), 3)
+            ]
+            self.last_frame = None
+        elapsed = 0.0 if self.last_frame is None else min(0.5, max(0.0, now - self.last_frame))
+        self.last_frame = now
+        screen.erase()
+        renderer = Renderer(screen)
+        for drop in self.drops:
+            previous = math.floor(drop.head)
+            drop.head += elapsed * drop.speed
+            for _ in range(math.floor(drop.head) - previous):
+                drop.glyphs.appendleft(self.rng.choice(self.GLYPHS))
+                drop.glyphs.pop()
+            if drop.head - len(drop.glyphs) >= height:
+                drop.head = self.rng.uniform(-height, -1)
+                drop.speed = self.rng.uniform(3, 10)
+            for offset, glyph in enumerate(drop.glyphs):
+                y = math.floor(drop.head) - offset
+                if 0 <= y < height:
+                    attr = Theme.EMPHASIS if offset == 0 else Theme.OK if offset < 4 else Theme.RAM_ARC
+                    renderer.put(y, drop.x, glyph, attr)
+        prompt = " PRESS ANY KEY TO RETURN "
+        if height >= 3 and width >= len(prompt):
+            renderer.put(height - 2, (width - len(prompt)) // 2, prompt, Theme.EMPHASIS)
+        screen.refresh()
 
 
 def run_command(arguments: list[str], timeout: float = 3.0) -> str:
@@ -1397,6 +1477,8 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
         pass
     screen.keypad(True)
     screen.timeout(200)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(25)
     Theme.initialise()
     screen.erase()
     screen.refresh()
@@ -1416,10 +1498,31 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
     next_vm = 0.0
     next_hardware = 0.0
     next_draw = 0.0
+    idle = IdleTimer(screensaver_timeout(config.get("SCREENSAVER_TIMEOUT", "300")), time.monotonic())
+    saver = MatrixScreensaver()
 
     try:
         while True:
+            key = screen.getch()
             now = time.monotonic()
+            was_active = idle.active
+            idle.update(now, key)
+            if idle.active != was_active:
+                if idle.active:
+                    # Read Ctrl+C/Ctrl+Z as wake keys while the animation owns input.
+                    curses.raw()
+                    screen.timeout(50)
+                    saver = MatrixScreensaver()
+                else:
+                    curses.noraw()
+                    curses.cbreak()
+                    curses.flushinp()
+                    screen.timeout(200)
+                screen.erase()
+                next_draw = 0.0
+            if key == curses.KEY_RESIZE:
+                screen.erase()
+                next_draw = 0.0
             if now >= next_sample:
                 state.metrics = sampler.sample()
                 state.cpu_history.append(state.metrics.cpu_percent)
@@ -1476,14 +1579,17 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
                 next_hardware = now + hardware_interval
 
             if now >= next_draw:
-                draw_dashboard(screen, state, config, refresh_interval)
-                next_draw = now + min(0.5, refresh_interval)
-            key = screen.getch()
-            if key == curses.KEY_RESIZE:
-                screen.erase()
-                next_draw = 0.0
+                if idle.active:
+                    saver.draw(screen, now)
+                    next_draw = now + saver.FRAME_INTERVAL
+                else:
+                    draw_dashboard(screen, state, config, refresh_interval)
+                    next_draw = now + min(0.5, refresh_interval)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+        if idle.active:
+            curses.noraw()
+            curses.cbreak()
 
 
 def run_check(config: dict[str, str]) -> int:
@@ -1546,4 +1652,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
