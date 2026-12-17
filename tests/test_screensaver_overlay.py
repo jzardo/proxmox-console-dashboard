@@ -52,6 +52,29 @@ class OverlayTests(unittest.TestCase):
         saver.draw(screen, 0.2)
         self.assertEqual(screen.text(y, x, len(PROMPT)), PROMPT)
 
+    def test_respawning_rain_eventually_crosses_every_prompt_column(self):
+        height, width = 10, 30
+        screen = RecordingScreen((height, width))
+        saver = dashboard.MatrixScreensaver()
+        saver.size = screen.size
+        y = height - 2
+        x = (width - len(PROMPT)) // 2
+        saver.drops = [dashboard.MatrixDrop(column, y, 10, deque("Z"))
+                       for column in range(1, width - 1, 3)]
+        count = len(saver.drops)
+        saver.rng.choice = lambda _: "Z"
+        saver.rng.uniform = lambda low, high: -1 if low < 0 else 10
+        visited = set()
+        for frame in range(1000):
+            saver.draw(screen, frame / 10)
+            columns = [drop.x for drop in saver.drops]
+            self.assertEqual(len(columns), count)
+            self.assertEqual(len(set(columns)), count, "rain columns must not collide")
+            visited.update(column for row, column, text, _ in screen.writes
+                           if row == y and text == "Z")
+        eligible = set(range(max(1, x), min(width - 1, x + len(PROMPT))))
+        self.assertEqual(eligible - visited, set(), "some prompt columns were never crossed")
+
     def test_overlay_after_resize_uses_new_prompt_location(self):
         screen = RecordingScreen((10, 40))
         saver = dashboard.MatrixScreensaver()
@@ -68,6 +91,27 @@ class OverlayTests(unittest.TestCase):
         prompt_write = next(i for i, write in enumerate(screen.writes) if write[2] == PROMPT)
         rain_write = next(i for i, write in enumerate(screen.writes) if write[:3] == (y, x + 3, "Z"))
         self.assertLess(prompt_write, rain_write)
+
+    def test_respawns_stay_unique_and_in_bounds_across_small_resizes(self):
+        screen = RecordingScreen((5, 30))
+        saver = dashboard.MatrixScreensaver()
+        saver.rng.seed(5)
+        for width in (1, 2, 3, 4, 5, len(PROMPT), 3, 30):
+            with self.subTest(width=width):
+                screen.size = (5, width)
+                saver.draw(screen, 0)
+                count = len(range(1, max(1, width - 1), 3))
+                visited = set()
+                for _ in range(2 * width):
+                    for drop in saver.drops:
+                        drop.head = screen.size[0] + len(drop.glyphs)
+                    saver.draw(screen, 0)
+                    columns = [drop.x for drop in saver.drops]
+                    self.assertEqual(len(columns), count)
+                    self.assertEqual(len(set(columns)), count)
+                    self.assertTrue(all(1 <= column < width - 1 for column in columns))
+                    visited.update(columns)
+                self.assertEqual(visited, set(range(1, max(1, width - 1))))
 
     def test_small_terminal_omits_prompt_and_remains_in_bounds(self):
         screen = RecordingScreen((10, 40))
