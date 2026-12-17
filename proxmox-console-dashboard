@@ -135,6 +135,9 @@ class MatrixScreensaver:
         self.last_frame = now
         screen.erase()
         renderer = Renderer(screen)
+        prompt = " PRESS ANY KEY TO RETURN "
+        if height >= 3 and width >= len(prompt):
+            renderer.put(height - 2, (width - len(prompt)) // 2, prompt, Theme.EMPHASIS)
         for drop in self.drops:
             previous = math.floor(drop.head)
             drop.head += elapsed * drop.speed
@@ -149,9 +152,6 @@ class MatrixScreensaver:
                 if 0 <= y < height:
                     attr = Theme.EMPHASIS if offset == 0 else Theme.OK if offset < 4 else Theme.RAM_ARC
                     renderer.put(y, drop.x, glyph, attr)
-        prompt = " PRESS ANY KEY TO RETURN "
-        if height >= 3 and width >= len(prompt):
-            renderer.put(height - 2, (width - len(prompt)) // 2, prompt, Theme.EMPHASIS)
         screen.refresh()
 
 

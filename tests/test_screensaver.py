@@ -137,6 +137,19 @@ class ScreensaverTests(unittest.TestCase):
                 dashboard.fetch_vms = lambda: ([], "")
                 dashboard.fetch_hardware = lambda: dashboard.HardwareSnapshot()
                 dashboard.run_all_probes = lambda config: None
+                # Keep this PTY test focused on wake/resize/shutdown: a fixed
+                # rain column outside the centered prompt makes its byte marker
+                # deterministic even when rain is drawn over the prompt.
+                class PtyScreensaver(dashboard.MatrixScreensaver):
+                    def draw(self, screen, now):
+                        if self.size != screen.getmaxyx():
+                            self.size = screen.getmaxyx()
+                            self.drops = [dashboard.MatrixDrop(1, 0, 1, dashboard.deque("Z"))]
+                            self.last_frame = None
+                        super().draw(screen, now)
+
+                dashboard.MatrixScreensaver = PtyScreensaver
+                dashboard.FastSampler = lambda *args: Mock(sample=Mock(return_value=dashboard.Metrics()))
                 signal.signal(signal.SIGTERM, dashboard.request_shutdown)
                 try:
                     dashboard.curses.wrapper(dashboard.curses_main, dict(dashboard.DEFAULTS, SCREENSAVER_TIMEOUT="0.8"))
