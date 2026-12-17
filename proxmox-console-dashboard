@@ -135,6 +135,10 @@ class MatrixScreensaver:
         self.last_frame = now
         screen.erase()
         renderer = Renderer(screen)
+        prompt = " PRESS ANY KEY TO RETURN "
+        if height >= 3 and width >= len(prompt):
+            renderer.put(height - 2, (width - len(prompt)) // 2, prompt, Theme.EMPHASIS)
+        occupied_columns = {drop.x for drop in self.drops}
         for drop in self.drops:
             previous = math.floor(drop.head)
             drop.head += elapsed * drop.speed
@@ -144,14 +148,18 @@ class MatrixScreensaver:
             if drop.head - len(drop.glyphs) >= height:
                 drop.head = self.rng.uniform(-height, -1)
                 drop.speed = self.rng.uniform(3, 10)
+                # Move through interior columns without stacking raindrops.
+                occupied_columns.discard(drop.x)
+                candidate = 1 + drop.x % (width - 2)
+                while candidate in occupied_columns:
+                    candidate = 1 + candidate % (width - 2)
+                drop.x = candidate
+                occupied_columns.add(drop.x)
             for offset, glyph in enumerate(drop.glyphs):
                 y = math.floor(drop.head) - offset
                 if 0 <= y < height:
                     attr = Theme.EMPHASIS if offset == 0 else Theme.OK if offset < 4 else Theme.RAM_ARC
                     renderer.put(y, drop.x, glyph, attr)
-        prompt = " PRESS ANY KEY TO RETURN "
-        if height >= 3 and width >= len(prompt):
-            renderer.put(height - 2, (width - len(prompt)) // 2, prompt, Theme.EMPHASIS)
         screen.refresh()
 
 
