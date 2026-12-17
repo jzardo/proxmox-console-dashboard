@@ -104,6 +104,17 @@ Configuration lives at:
 Gateway, DNS servers, route interface, physical uplink and link speed are
 autodetected. No site-specific settings are required.
 
+For custom installations that use a different virtual terminal for login,
+`LOGIN_VT` changes the footer hint (valid values: 1–12; default: 2):
+
+```bash
+LOGIN_VT=2
+```
+
+This setting only changes the displayed hint; it does **not** configure or
+start a login prompt. The standard installer still reserves tty1 and starts a
+login on tty2. Make sure a login is actually available on the selected VT.
+
 ### Optional monitored hosts
 
 Configure up to three additional targets. Entries with an empty target are
