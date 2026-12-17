@@ -32,6 +32,7 @@ DEFAULTS = {
     "VM_INTERVAL": "2",
     "HARDWARE_INTERVAL": "15",
     "SCREENSAVER_TIMEOUT": "300",
+    "RENDER_WATCHDOG_TIMEOUT": "0",
     "INTERNET_TARGETS": "1.1.1.1 8.8.8.8",
     "INTERNET_HTTPS_URL": "https://connectivitycheck.gstatic.com/generate_204",
     "DNS_TEST_NAME": "example.com",
@@ -48,6 +49,7 @@ DEFAULTS = {
 
 def load_config(path: str) -> dict[str, str]:
     config = dict(DEFAULTS)
+    watchdog_seen = False
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -61,10 +63,17 @@ def load_config(path: str) -> dict[str, str]:
         key = key.strip()
         if key not in config:
             continue
+        if key == "RENDER_WATCHDOG_TIMEOUT":
+            if watchdog_seen:
+                config[key] = ""
+                continue
+            watchdog_seen = True
         try:
             parsed = shlex.split(value.strip(), comments=True)
-            config[key] = parsed[0] if parsed else ""
+            config[key] = parsed[0] if parsed and (key != "RENDER_WATCHDOG_TIMEOUT" or len(parsed) == 1) else ""
         except ValueError:
+            if key == "RENDER_WATCHDOG_TIMEOUT":
+                config[key] = ""
             continue
     return config
 
@@ -1585,6 +1594,8 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
                 else:
                     draw_dashboard(screen, state, config, refresh_interval)
                     next_draw = now + min(0.5, refresh_interval)
+                if float(config.get("RENDER_WATCHDOG_TIMEOUT", "0")) > 0:
+                    signal.setitimer(signal.ITIMER_REAL, float(config["RENDER_WATCHDOG_TIMEOUT"]))
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
         if idle.active:
@@ -1641,12 +1652,32 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
     try:
+        watchdog_timeout = float(config["RENDER_WATCHDOG_TIMEOUT"])
+        if not math.isfinite(watchdog_timeout) or watchdog_timeout < 0:
+            raise ValueError("must be a finite non-negative number")
+        if 0 < watchdog_timeout < 1:
+            raise ValueError("must be zero or at least one second")
+        if watchdog_timeout:
+            if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL:
+                raise ValueError("SIGALRM disposition is not default")
+            if signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, []):
+                raise ValueError("SIGALRM is blocked")
+            if any(signal.getitimer(signal.ITIMER_REAL)):
+                raise ValueError("ITIMER_REAL is already in use")
+            signal.setitimer(signal.ITIMER_REAL, watchdog_timeout)
+    except (ValueError, OverflowError, OSError) as error:
+        print(f"Unable to start render watchdog: {error}", file=sys.stderr)
+        return 1
+    try:
         curses.wrapper(curses_main, config)
     except KeyboardInterrupt:
         return 0
     except curses.error as error:
         print(f"Unable to start the TUI: {error}", file=sys.stderr)
         return 1
+    finally:
+        if watchdog_timeout:
+            signal.setitimer(signal.ITIMER_REAL, 0)
     return 0
 
 

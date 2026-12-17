@@ -181,6 +181,29 @@ This is a visual screensaver, not a security lock. A modifier key alone (such as
 Shift) may not generate terminal input; press a letter, arrow or other normal
 key. Ctrl+C still exits a dashboard launched over SSH when it is already awake.
 
+### Optional render-progress watchdog
+
+The watchdog is disabled by default. To enable it, for example:
+
+```bash
+RENDER_WATCHDOG_TIMEOUT=30
+```
+
+The value is in seconds: `0` disables it; otherwise use a finite value of at
+least one second. Allow enough time for normal startup and refreshes. Invalid
+or duplicate watchdog assignments prevent the TUI from starting. The watchdog
+starts before curses setup
+and is rearmed only after a dashboard or screensaver refresh completes. If no
+refresh completes in time, the process is terminated by SIGALRM. This is a
+failure exit, not graceful curses cleanup; a supervisor may restart the process
+according to its own policy. `--check` does not use the watchdog.
+
+Enabling it requires an unblocked SIGALRM with its default disposition and an
+unused ITIMER_REAL; otherwise the TUI refuses to start. It detects a lack of
+completed main-thread render progress, not stale collector data or physical
+display visibility, and cannot guarantee recovery from uninterruptible kernel
+stalls or an unscheduled process.
+
 ### Boot and logging
 
 The installer adds a small systemd manager drop-in with `ShowStatus=no`, starts
