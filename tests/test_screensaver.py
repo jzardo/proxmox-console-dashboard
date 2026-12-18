@@ -134,8 +134,14 @@ class ScreensaverTests(unittest.TestCase):
                 os.environ["TERM"] = "linux"
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
                 dashboard.initialise_state = lambda config: dashboard.DashboardState("test", "", "", "", 1000)
+                dashboard.FastSampler = lambda *args: Mock(sample=Mock(return_value=dashboard.Metrics()))
+                dashboard.shutil.which = lambda command: None
                 dashboard.fetch_vms = lambda: ([], "")
                 dashboard.fetch_hardware = lambda: dashboard.HardwareSnapshot()
+                dashboard._storage_entries = lambda: []
+                dashboard._local_disks = lambda: []
+                dashboard._zfs_pools = lambda: []
+                dashboard._cpu_temperature = lambda: None
                 dashboard.run_all_probes = lambda config: None
                 signal.signal(signal.SIGTERM, dashboard.request_shutdown)
                 try:

@@ -133,12 +133,25 @@ LINK_CAPACITY_MBPS=""
 
 Leave both empty for automatic detection.
 
-Storage, disk and SMART data refresh every 15 seconds by default. This can be
-changed independently from the one-second charts:
+Storage, local disk SMART, ZFS pools (including scrub status), and CPU temperature
+are collected every 15 seconds by default. Set `HARDWARE_INTERVAL` to change the
+shared fallback, or set individual intervals in seconds:
 
 ```bash
 HARDWARE_INTERVAL=15
+STORAGE_INTERVAL=""  # Proxmox storage
+SMART_INTERVAL=""    # local disk discovery and SMART health/temperature/wear
+ZFS_INTERVAL=""      # ZFS pool and scrub status
+CPU_TEMP_INTERVAL="" # CPU temperature sensors
 ```
+
+An unset, empty, non-numeric, non-finite or non-positive individual interval
+inherits `HARDWARE_INTERVAL`; an invalid `HARDWARE_INTERVAL` falls back to 15
+seconds. Positive fractional values are accepted. Each collection starts once
+at startup, runs independently, and is scheduled from its last start. A slow
+collection is not started again while still running; if overdue, it starts
+again after completion. Polling is subject to the dashboard loop's timing.
+`--check` performs a single collection of each source regardless of intervals.
 
 ## Diagnostics
 

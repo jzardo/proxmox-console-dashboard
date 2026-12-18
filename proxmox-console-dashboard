@@ -31,6 +31,10 @@ DEFAULTS = {
     "PROBE_INTERVAL": "5",
     "VM_INTERVAL": "2",
     "HARDWARE_INTERVAL": "15",
+    "STORAGE_INTERVAL": "",
+    "SMART_INTERVAL": "",
+    "ZFS_INTERVAL": "",
+    "CPU_TEMP_INTERVAL": "",
     "SCREENSAVER_TIMEOUT": "300",
     "INTERNET_TARGETS": "1.1.1.1 8.8.8.8",
     "INTERNET_HTTPS_URL": "https://connectivitycheck.gstatic.com/generate_204",
@@ -73,6 +77,15 @@ def positive_float(value: str, fallback: float) -> float:
     try:
         result = float(value)
         return result if result > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def hardware_interval(value: str, fallback: float) -> float:
+    """Use a finite, positive interval or inherit the caller's fallback."""
+    try:
+        result = float(value)
+        return result if math.isfinite(result) and result > 0 else fallback
     except (TypeError, ValueError):
         return fallback
 
@@ -1486,17 +1499,27 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
     refresh_interval = positive_float(config["UPDATE_INTERVAL"], 1.0)
     probe_interval = positive_float(config["PROBE_INTERVAL"], 5.0)
     vm_interval = positive_float(config["VM_INTERVAL"], 2.0)
-    hardware_interval = positive_float(config["HARDWARE_INTERVAL"], 15.0)
+    hardware_default = hardware_interval(config.get("HARDWARE_INTERVAL", ""), 15.0)
+    hardware_jobs = {
+        "storages": (_storage_entries, hardware_interval(config.get("STORAGE_INTERVAL", ""), hardware_default)),
+        "disks": (_local_disks, hardware_interval(config.get("SMART_INTERVAL", ""), hardware_default)),
+        "pools": (lambda: _zfs_pools() if shutil.which("zpool") else [], hardware_interval(config.get("ZFS_INTERVAL", ""), hardware_default)),
+        "cpu_temperature": (_cpu_temperature, hardware_interval(config.get("CPU_TEMP_INTERVAL", ""), hardware_default)),
+    }
     state = initialise_state(config)
     sampler = FastSampler(state.uplink_interface, state.link_mbps)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    # One slot per independent job (including probe and VM): a stalled sensor
+    # must not starve other collections or cause unbounded queued retries.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
     probe_future: concurrent.futures.Future[ProbeBundle] | None = None
     vm_future: concurrent.futures.Future[tuple[list[VirtualMachine], str]] | None = None
-    hardware_future: concurrent.futures.Future[HardwareSnapshot] | None = None
+    hardware_futures: dict[str, concurrent.futures.Future[Any]] = {}
+    hardware_next = {name: 0.0 for name in hardware_jobs}
+    hardware_errors: set[str] = set()
     next_sample = 0.0
     next_probe = 0.0
     next_vm = 0.0
-    next_hardware = 0.0
+
     next_draw = 0.0
     idle = IdleTimer(screensaver_timeout(config.get("SCREENSAVER_TIMEOUT", "300")), time.monotonic())
     saver = MatrixScreensaver()
@@ -1560,13 +1583,21 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
                 except Exception:
                     state.vm_error = "internal failure while reading VMs"
                 vm_future = None
-            if hardware_future is not None and hardware_future.done():
-                try:
-                    state.hardware = hardware_future.result()
-                    state.last_hardware_update = now
-                except Exception:
-                    state.hardware.error = "internal failure while reading storage"
-                hardware_future = None
+            for name, future in list(hardware_futures.items()):
+                if future.done():
+                    try:
+                        setattr(state.hardware, name, future.result())
+                        state.last_hardware_update = now
+                        hardware_errors.discard(name)
+                    except Exception:
+                        hardware_errors.add(name)
+                    del hardware_futures[name]
+            if hardware_errors:
+                state.hardware.error = "internal failure while reading storage"
+            elif state.hardware.storages or state.hardware.disks or state.hardware.pools:
+                state.hardware.error = ""
+            else:
+                state.hardware.error = "storage data unavailable"
 
             if now >= next_probe and probe_future is None:
                 probe_future = executor.submit(run_all_probes, config)
@@ -1574,9 +1605,10 @@ def curses_main(screen: Any, config: dict[str, str]) -> None:
             if now >= next_vm and vm_future is None:
                 vm_future = executor.submit(fetch_vms)
                 next_vm = now + vm_interval
-            if now >= next_hardware and hardware_future is None:
-                hardware_future = executor.submit(fetch_hardware)
-                next_hardware = now + hardware_interval
+            for name, (collector, interval) in hardware_jobs.items():
+                if now >= hardware_next[name] and name not in hardware_futures:
+                    hardware_futures[name] = executor.submit(collector)
+                    hardware_next[name] = now + interval
 
             if now >= next_draw:
                 if idle.active:
